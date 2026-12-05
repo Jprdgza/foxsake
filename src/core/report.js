@@ -1,4 +1,7 @@
 // Turns scan findings + conversion results into a plain-English Markdown report.
+// Reports get shared, so the random part of the add-on's Firefox ID is hidden everywhere in them
+// (<base>-…@foxsake): it's what stops others from building a file that installs over the add-on.
+import { redactId, redactText } from "./ids.js";
 
 const STATUS_LABEL = {
   shimmed: "✅ Patched by a shim",
@@ -48,25 +51,44 @@ export function classifyFindings(findings, shimResult, background) {
       default:
         if (f.id.startsWith("api:")) { status = "unsupported"; note = "No Firefox equivalent; code paths that call this will fail."; }
     }
-    out.push({ ...f, files: [...f.files], title: TITLES[f.id] ?? `chrome.${f.api ?? f.id}`, status, note });
+    out.push({ ...f, files: [...f.files], title: (Object.hasOwn(TITLES, f.id) ? TITLES[f.id] : null) ?? `chrome.${f.api ?? f.id}`, status, note });
   }
   const order = ["unsupported", "experiment", "shimmed", "rewritten", "info"];
   return out.sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status) || b.count - a.count);
 }
 
-const esc = (s) => String(s ?? "").replace(/\|/g, "\\|").replace(/\n/g, " ");
-const short = (v) => (v === undefined ? "" : esc(JSON.stringify(v)).slice(0, 160));
+// Escaping. Names, file paths, manifest values and lint messages come from the package, so they must
+// not be able to add Markdown or HTML to the report (links, images, <details> tags, table cells).
+const oneLine = (s) => String(s ?? "").replace(/[\r\n]+/g, " ");
+/** Plain text: Markdown punctuation and HTML brackets are backslash-escaped (CommonMark allows it for any ASCII punctuation). */
+export const mdText = (s) => oneLine(s).replace(/[\\`*_[\]<>|!~]/g, "\\$&");
+/** Text that keeps Fox Sake's own `code` formatting; only HTML, links and table breaks are escaped. */
+const esc = (s) => oneLine(s).replace(/[\\<>|[\]]/g, "\\$&");
+const longestRun = (s, ch) => Math.max(0, ...(String(s).match(new RegExp(`\\${ch}+`, "g")) ?? []).map((r) => r.length));
+/** An inline code span that nothing inside can close: its fence is longer than any run of backticks in it. */
+export const mdCode = (s) => {
+  const t = oneLine(s).replace(/\|/g, "\\|"); // a | would still end a table cell
+  const fence = "`".repeat(longestRun(t, "`") + 1);
+  const pad = t.startsWith("`") || t.endsWith("`") ? " " : "";
+  return `${fence}${pad}${t}${pad}${fence}`;
+};
+/** A fenced code block that nothing inside can close: at least 3 backticks, and more than any run inside. */
+export const mdFence = (text, lang = "") => {
+  const fence = "`".repeat(Math.max(3, longestRun(text, "`") + 1));
+  return `${fence}${lang}\n${text}\n${fence}`;
+};
+const short = (v) => (v === undefined ? "" : mdCode(JSON.stringify(v).slice(0, 160)));
 
 export function renderFindings(classified) {
   if (!classified.length) return "No Chrome-only code found. 🎉\n";
   let md = "| Status | What | Times seen | Explanation |\n|---|---|---|---|\n";
   for (const f of classified) {
-    md += `| ${STATUS_LABEL[f.status]} | ${esc(f.title)} | ${f.count} in ${f.files.length} file(s) | ${esc(f.what)}${f.note ? " " + esc(f.note) : ""} |\n`;
+    md += `| ${STATUS_LABEL[f.status]} | ${mdText(f.title)} | ${f.count} in ${f.files.length} file(s) | ${esc(f.what)}${f.note ? " " + esc(f.note) : ""} |\n`;
   }
   md += "\n<details><summary>Where each one was found (first examples)</summary>\n\n";
   for (const f of classified) {
-    md += `**${esc(f.title)}**\n\n`;
-    for (const ex of f.examples) md += `- \`${ex.file}:${ex.line}\`: \`${ex.snippet.replace(/`/g, "'").slice(0, 140)}\`\n`;
+    md += `**${mdText(f.title)}**\n\n`;
+    for (const ex of f.examples) md += `- ${mdCode(`${ex.file}:${ex.line}`)}: ${mdCode(String(ex.snippet).slice(0, 140))}\n`;
     md += "\n";
   }
   md += "</details>\n\n*Minified code often bundles helper libraries that mention APIs they never call, so 'seen' doesn't always mean 'used'.*\n";
@@ -77,11 +99,11 @@ export function renderReport(r) {
   const { meta } = r;
   const unsupported = r.classified.filter((f) => f.status === "unsupported");
   const experiments = r.classified.filter((f) => f.status === "experiment");
-  let md = `# ${meta.name} ${meta.version}: Fox Sake conversion report\n\n`;
+  let md = `# ${mdText(meta.name)} ${mdText(meta.version)}: Fox Sake conversion report\n\n`;
   md += `| | |\n|---|---|\n`;
-  md += `| Source | ${esc(meta.source ?? "local file")} (${meta.format.toUpperCase()}) |\n`;
-  md += `| Chrome ID | \`${meta.chromeId ?? "unknown"}\` |\n| Firefox ID | \`${meta.geckoId}\` |\n`;
-  md += `| Manifest version | ${r.original.manifest_version} |\n`;
+  md += `| Source | ${meta.source ? mdCode(meta.source) : "local file"} (${mdText(meta.format.toUpperCase())}) |\n`;
+  md += `| Chrome ID | \`${meta.chromeId ?? "unknown"}\` |\n| Firefox ID | \`${redactId(meta.geckoId)}\` (the random part is private) |\n`;
+  md += `| Manifest version | ${mdText(r.original.manifest_version)} |\n`;
   md += `| Compat data | @mdn/browser-compat-data ${r.support.bcdVersion}, checked against Firefox ${r.support.target} |\n`;
   md += `| Converted | ${meta.convertedAt} by Fox Sake ${meta.foxsakeVersion} |\n\n`;
 
@@ -98,24 +120,26 @@ export function renderReport(r) {
 
   md += `## Shims injected\n\n`;
   if (!r.applied.length) md += "None needed.\n\n";
-  for (const a of r.applied) md += `- **${a.id}**: ${a.why} *Why: ${a.trigger}. Loaded in: ${a.where.join(", ")}.*\n`;
-  if (r.notes.length) md += "\n" + r.notes.map((n) => `- Note: ${n}`).join("\n") + "\n";
+  for (const a of r.applied) md += `- **${a.id}**: ${esc(a.why)} *Why: ${esc(a.trigger)}. Loaded in: ${a.where.join(", ")}.*\n`;
+  if (r.notes.length) md += "\n" + r.notes.map((n) => `- Note: ${esc(n)}`).join("\n") + "\n";
   md += "\n";
 
   md += `## Manifest changes\n\n| Key | Change | Before | After | Why |\n|---|---|---|---|---|\n`;
-  for (const c of r.changes) md += `| \`${esc(c.path)}\` | ${c.action} | ${short(c.before)} | ${short(c.after)} | ${esc(c.reason)} |\n`;
-  md += `\n<details><summary>Full manifest: before and after</summary>\n\n**Before (Chrome):**\n\n\`\`\`json\n${JSON.stringify(r.original, null, 2)}\n\`\`\`\n\n**After (Firefox):**\n\n\`\`\`json\n${JSON.stringify(r.manifest, null, 2)}\n\`\`\`\n</details>\n\n`;
+  for (const c of r.changes) md += `| ${mdCode(c.path)} | ${c.action} | ${short(c.before)} | ${short(c.after)} | ${esc(c.reason)} |\n`;
+  md += `\n<details><summary>Full manifest: before and after</summary>\n\n**Before (Chrome):**\n\n${mdFence(JSON.stringify(r.original, null, 2), "json")}\n\n` +
+    `**After (Firefox):**\n\n${mdFence(JSON.stringify(r.manifest, null, 2), "json")}\n</details>\n\n`;
 
   if (r.urlRewrites.length || r.removedFiles.length) {
     md += `## File changes\n\n`;
     for (const u of r.urlRewrites) {
       md += u.kind === "global"
-        ? `- \`${u.file}\`: ${u.count}× \`Function("return this")()\` → \`globalThis\` (Firefox blocks that eval trick in extensions; in content scripts it crashed the script)\n`
-        : `- \`${u.file}\`: ${u.count} chrome-extension:// URL(s) rewritten for Firefox\n`;
+        ? `- ${mdCode(u.file)}: ${u.count}× \`Function("return this")()\` → \`globalThis\` (Firefox blocks that eval trick in extensions; in content scripts it crashed the script)\n`
+        : `- ${mdCode(u.file)}: ${u.count} chrome-extension:// URL(s) rewritten for Firefox\n`;
     }
-    if (r.removedFiles.length) md += `- Removed Chrome Web Store metadata: ${r.removedFiles.map((f) => `\`${f}\``).join(", ")}\n`;
+    if (r.removedFiles.length) md += `- Removed Chrome Web Store metadata: ${r.removedFiles.map(mdCode).join(", ")}\n`;
     md += "\n";
   }
-  if (r.warnings.length) md += `## Warnings\n\n${r.warnings.map((w) => `- ${w}`).join("\n")}\n\n`;
-  return md;
+  if (r.warnings.length) md += `## Warnings\n\n${r.warnings.map((w) => `- ${esc(w)}`).join("\n")}\n\n`;
+  // Also covers the after-manifest, the manifest-changes table and notes.
+  return redactText(md, meta.geckoId);
 }

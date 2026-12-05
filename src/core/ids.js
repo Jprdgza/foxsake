@@ -41,14 +41,49 @@ export function chooseGeckoId(base, known = {}) {
   return { geckoId: `${base}-${hex}${ID_SUFFIX}`, isNew: true };
 }
 
-/** Builds `known` for chooseGeckoId() from a list of installed add-on IDs plus saved choices. */
-export function knownIds(installedIds, saved = {}) {
+/**
+ * Sorts the installed add-ons that carry an @foxsake ID into the ones Fox Sake may reuse and the ones it
+ * must not. An installed ID is only reused if Fox Sake recorded it as its own: it's one of the `saved`
+ * choices, or in `recorded` (the add-on's report keys, or the CLI's registry keys). Anyone can install an
+ * .xpi called <chromeId>-0000000000000000@foxsake; reusing that ID would hand the next real conversion,
+ * and the user's data, to whoever built it. Such an add-on lands in `unrecorded` instead, and the
+ * conversion gets a fresh random ID and installs next to it, unless the user explicitly adopts it
+ * (`adopt`: also reuse unrecorded installed IDs).
+ * @returns {{known: Object<string, string>, unrecorded: Object<string, string>}}
+ */
+export function reusableIds(installedIds, saved = {}, recorded = [], { adopt = false } = {}) {
   const known = {};
+  const unrecorded = {};
   for (const [base, id] of Object.entries(saved ?? {})) if (idBase(id) === base) known[base] = id;
-  // An installed add-on wins over a saved choice: updating it is what keeps its data.
+  const ours = new Set([...Object.values(known), ...recorded]);
+  // An installed, recorded add-on wins over a saved choice: updating it is what keeps its data.
   for (const id of installedIds) {
     const base = idBase(id);
-    if (base && !installedIds.includes(known[base])) known[base] = id;
+    if (!base) continue;
+    if (!ours.has(id)) { unrecorded[base] ??= id; continue; }
+    if (!installedIds.includes(known[base])) known[base] = id;
   }
-  return known;
+  if (adopt) for (const [base, id] of Object.entries(unrecorded)) known[base] = id;
+  return { known, unrecorded };
+}
+
+/** The `known` map for chooseGeckoId(): saved choices plus installed add-ons Fox Sake recorded. */
+export function knownIds(installedIds, saved = {}, recorded = []) {
+  return reusableIds(installedIds, saved, recorded).known;
+}
+
+/**
+ * The ID with its random part hidden, for anything a person might share (reports, terminal output):
+ * <base>-…@foxsake. The random part is what stops others from building a file that installs over the
+ * add-on, so it stays private. Other IDs are returned unchanged.
+ */
+export function redactId(geckoId) {
+  const m = ID_RE.exec(String(geckoId ?? ""));
+  return m && m[2] ? `${m[1]}-…${ID_SUFFIX}` : String(geckoId ?? "");
+}
+
+/** `text` with every occurrence of `geckoId` replaced by redactId(geckoId). */
+export function redactText(text, geckoId) {
+  const hidden = redactId(geckoId);
+  return geckoId && hidden !== geckoId ? String(text).split(geckoId).join(hidden) : String(text);
 }

@@ -7,8 +7,9 @@ import { rewriteManifest, displayName, slugify } from "./manifest.js";
 import { applyShims } from "./shims.js";
 import { createSupport, DEFAULT_TARGET } from "./support.js";
 import { classifyFindings, renderReport } from "./report.js";
+import { PERMISSIONS_FORMAT } from "./replace.js";
 
-export const FOXSAKE_VERSION = "2.0.5";
+export const FOXSAKE_VERSION = "2.0.6";
 
 /**
  * Opens a package and returns {files, manifest, chromeId, localId, format, packageSha256} without changing anything.
@@ -52,6 +53,10 @@ export async function openPackage(bytes, { chromeId: givenId } = {}) {
   return { files, manifest, chromeId, localId, format: crx.format, packageSha256: await sha256Hex(crx.zip) };
 }
 
+function randomHex(n) {
+  return [...globalThis.crypto.getRandomValues(new Uint8Array(n))].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 async function sha256Hex(bytes) {
   const d = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
   return [...d].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -72,9 +77,11 @@ export async function scanPackage(bytes, opts = {}) {
 /**
  * Full conversion.
  * @param {Uint8Array} bytes CRX or ZIP
- * @param {{chromeId?: string, targetVersion?: string, source?: string, knownIds?: Object<string, string>}} opts
+ * @param {{chromeId?: string, targetVersion?: string, source?: string, knownIds?: Object<string, string>, nonce?: string}} opts
  *   `knownIds` maps an ID base (Chrome ID or local-<hash>) to the Firefox ID already in use for it, so
  *   updates keep the same ID. Without an entry, the conversion gets a new random ID (meta.newId).
+ *   `nonce` is the build's private random value (see shims.js "foxsake-check"); a new one if not given.
+ * @returns {{xpi: Uint8Array, manifest: object, meta: object, report: string, classified: Array, nonce: string}}
  */
 export async function convert(bytes, opts = {}) {
   const support = createSupport(opts.targetVersion ?? DEFAULT_TARGET);
@@ -93,11 +100,14 @@ export async function convert(bytes, opts = {}) {
   const slug = slugify(shortName && !shortName.startsWith("__MSG_") && shortName.length < name.length ? shortName : name);
   const rewritten = rewriteManifest(original, { files, chromeId, localId, support, knownIds: opts.knownIds });
   const manifest = rewritten.manifest;
-  const shimResult = applyShims({ files, manifest, original, findings, background: rewritten.background, chromeId, geckoId: rewritten.geckoId });
+  // A new random value for every build. The background shim gives it to Fox Sake when asked, so Fox
+  // Sake can tell this build from a same-version file built elsewhere. Kept out of meta and the report.
+  const nonce = opts.nonce ?? randomHex(16);
+  const shimResult = applyShims({ files, manifest, original, findings, background: rewritten.background, chromeId, geckoId: rewritten.geckoId, nonce });
 
   const missing = checkReferencedFiles(manifest, files);
   files.set("manifest.json", toBytes(JSON.stringify(manifest, null, 2)));
-  files.set(SOURCE_FILE, toBytes(JSON.stringify({ packageSha256, chromeId, version: manifest.version }, null, 2)));
+  files.set(SOURCE_FILE, toBytes(JSON.stringify({ packageSha256, chromeId, version: manifest.version, nonce }, null, 2)));
   const xpi = writeZip(files);
 
   const classified = classifyFindings(findings, shimResult, rewritten.background);
@@ -110,6 +120,7 @@ export async function convert(bytes, opts = {}) {
     idBase: rewritten.idBase,
     newId: rewritten.newId,
     permissions: declaredPermissions(manifest),
+    permissionsFormat: PERMISSIONS_FORMAT,
     format,
     packageSha256,
     source: opts.source ?? null,
@@ -123,12 +134,14 @@ export async function convert(bytes, opts = {}) {
     changes: rewritten.changes, warnings: [...rewritten.warnings, ...missing], notes: shimResult.notes,
     applied: shimResult.applied, urlRewrites: shimResult.urlRewrites, removedFiles, background: rewritten.background,
   });
-  return { xpi, manifest, meta, report, classified };
+  return { xpi, manifest, meta, report, classified, nonce };
 }
 
 /**
  * Every permission the converted manifest asks for, required or optional, API or host, as one sorted
- * list. Optional ones are marked "(optional)". Used to show what an update adds.
+ * list. Optional ones are marked "(optional)". Content-script match patterns count as host access
+ * (a content script on <all_urls> reads and changes every site), including the ones Fox Sake adds for
+ * its website bridge. Used to show what an update adds.
  */
 export function declaredPermissions(m) {
   const out = new Set();
@@ -139,6 +152,7 @@ export function declaredPermissions(m) {
   add(m.host_permissions, false);
   add(m.optional_permissions, true);
   add(m.optional_host_permissions, true);
+  for (const cs of Array.isArray(m.content_scripts) ? m.content_scripts : []) add(cs?.matches, false);
   // Required beats optional when both list the same thing.
   for (const p of [...out]) if (p.endsWith(" (optional)") && out.has(p.slice(0, -11))) out.delete(p);
   return [...out].sort();

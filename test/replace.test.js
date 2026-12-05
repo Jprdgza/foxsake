@@ -79,7 +79,8 @@ test("a newer file from outside the store needs --replace; from the store it doe
 test("the converted add-on records its package fingerprint, and the CLI reads it back from the profile", async () => {
   const r = await convert(makeCrx3(ext("5.0"), victim), opts);
   const rec = JSON.parse(toText(readZip(r.xpi).get("foxsake/source.json")));
-  assert.deepEqual(rec, { packageSha256: r.meta.packageSha256, chromeId: victimId, version: "5.0" });
+  assert.deepEqual(rec, { packageSha256: r.meta.packageSha256, chromeId: victimId, version: "5.0", nonce: r.nonce });
+  assert.match(r.nonce, /^[0-9a-f]{32}$/);
   assert.match(r.meta.packageSha256, /^[0-9a-f]{64}$/);
 
   const profile = mkdtempSync(join(tmpdir(), "foxsake-profile-"));

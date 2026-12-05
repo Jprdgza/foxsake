@@ -23,6 +23,16 @@
       <button id="allow" class="primary">Allow access</button>
     </section>
 
+    <section id="integrity" class="card bad-card" hidden>
+      <h2>Fox Sake's own files don't match its build</h2>
+      <p>Some of Fox Sake's files are different from the ones its build listed. Someone may have changed Fox Sake or
+        installed a fake "Fox Sake update". A fake Fox Sake can read the private IDs of every extension you converted.</p>
+      <p><strong>What to do:</strong> open the menu → <strong>Add-ons and Themes</strong> (<code>about:addons</code>),
+        remove Fox Sake, and install it again from its releases page (see "Where Fox Sake updates come from" below).
+        Don't use any Fox Sake file someone sent you.</p>
+      <ul id="integrity-list" class="library"></ul>
+    </section>
+
     <section id="replaced" class="card bad-card" hidden>
       <h2>Replaced by a file Fox Sake didn't install</h2>
       <p>These converted extensions were replaced by a file that didn't come through Fox Sake. Whoever made that
@@ -42,12 +52,18 @@
       <div id="job-result" hidden>
         <ul id="job-summary" class="summary"></ul>
         <p id="perm-added" class="hint bad" hidden></p>
+        <div id="id-conflict" class="hint bad" hidden>
+          <p id="id-conflict-text"></p>
+          <button id="adopt-id" class="danger">Use that add-on's ID instead…</button>
+        </div>
         <div class="actions">
           <button id="install" class="primary">Install</button>
           <button id="install-older" class="danger" hidden>Install older version…</button>
-          <a id="save-xpi" class="button" download>Save .xpi</a>
+          <a id="save-xpi" class="button" download title="Contains this add-on's private ID: don't share it">Save private backup (.xpi)</a>
           <a id="save-report" class="button" download>Save report</a>
         </div>
+        <p class="muted">The backup <code>.xpi</code> contains this add-on's private ID: keep it to yourself, because anyone who
+          has it can build a file that installs over this extension. The report hides that ID and is safe to share.</p>
         <p id="install-hint" class="hint" hidden></p>
         <details>
           <summary>Full report</summary>
@@ -85,6 +101,16 @@
       </div>
       <p id="updates-status" class="muted"></p>
       <ul id="library" class="library"></ul>
+    </section>
+
+    <section class="card note">
+      <h2>Where Fox Sake updates come from</h2>
+      <p>Fox Sake updates come only from one place: the releases page of its source code,
+        <a href="https://github.com/Jprdgza/foxsake/releases" target="_blank" rel="noopener">github.com/Jprdgza/foxsake/releases</a>,
+        the one named in its README. <strong>Never install a Fox Sake <code>.xpi</code> someone sends you.</strong>
+        With signing off, any file that calls itself Fox Sake installs as an update, and it can read the private IDs
+        of every extension you converted.</p>
+      <p id="self-info" class="muted"></p>
     </section>
 
     <section class="card note">

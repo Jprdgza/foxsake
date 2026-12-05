@@ -11,6 +11,7 @@ import { readZip } from "../src/core/archive.js";
 import { latestVersion } from "../src/node/fetch-crx.js";
 import { obtain, doConvert, installAndWait } from "../src/node/pipeline.js";
 import { OUT, ROOT, loadRegistry } from "../src/node/library.js";
+import { findLegacyNativeHosts, removeLegacyNativeHosts } from "../src/node/doctor.js";
 import { zenBinary, zenGeckoVersion, zenVersion, zenDefaultProfile, installedAddons, profileConfigSnapshot, diffProfileConfig } from "../src/node/zen.js";
 
 const HELP = `Fox Sake: run Chrome Web Store extensions in Zen Browser
@@ -25,6 +26,7 @@ Usage:
   foxsake run <name|source>   Test in a separate test profile, with console logs saved
   foxsake list                Show converted extensions, installed versions, and shims
   foxsake update [name]       Rebuild + reinstall anything with a newer Web Store version
+  foxsake doctor              Find leftovers from Fox Sake 1.0 and offer to delete them
 
 Options:
   --force        (update) rebuild even if the version hasn't changed
@@ -33,6 +35,8 @@ Options:
   --allow-downgrade
                  (add, install, update) install an older version over a newer one. Older versions
                  can have security holes, and they get all of the installed version's data
+  --adopt-id     (add, convert, update) reuse the ID of an installed add-on Fox Sake has no record
+                 of. Only for add-ons you installed yourself: whoever made it chose that ID
   --no-lint      skip web-ext lint
   --fresh        (run) use a brand-new blank test profile for this run
   -h, --help     show this help
@@ -44,11 +48,11 @@ const fail = (msg) => { console.error(`\n✖ ${msg}`); process.exit(1); };
 async function main() {
   const { values: opts, positionals } = parseArgs({
     allowPositionals: true,
-    options: { force: { type: "boolean" }, replace: { type: "boolean" }, "allow-downgrade": { type: "boolean" }, "no-lint": { type: "boolean" }, fresh: { type: "boolean" }, help: { type: "boolean", short: "h" }, quiet: { type: "boolean" } },
+    options: { force: { type: "boolean" }, replace: { type: "boolean" }, "allow-downgrade": { type: "boolean" }, "adopt-id": { type: "boolean" }, "no-lint": { type: "boolean" }, fresh: { type: "boolean" }, help: { type: "boolean", short: "h" }, quiet: { type: "boolean" } },
   });
   let [cmd, ...rest] = positionals;
   if (opts.help || !cmd) return say(HELP);
-  const COMMANDS = { add, convert: convertCmd, scan, install, run, list, update };
+  const COMMANDS = { add, convert: convertCmd, scan, install, run, list, update, doctor };
   if (!COMMANDS[cmd]) { rest = [cmd, ...rest]; cmd = "add"; }
   await COMMANDS[cmd](rest, opts);
 }
@@ -197,5 +201,20 @@ async function update([target], opts) {
   say(updated ? `\nDone: ${updated} updated.` : "\nEverything is up to date.");
 }
 
+async function doctor() {
+  const found = findLegacyNativeHosts();
+  if (!found.length) return say("✔ No leftovers from Fox Sake 1.0 found.");
+  say("Found leftovers from Fox Sake 1.0's helper program. Fox Sake 2 doesn't use them, and they let any add-on");
+  say("that installs as button@foxsake (for example a fake \"Fox Sake update\") start a program on this Mac:\n");
+  for (const f of found) say(`• ${f.path}\n    ${f.what}`);
+  if (!process.stdin.isTTY) return say("\nNothing was deleted. Run \"foxsake doctor\" in Terminal to choose.");
+  const { createInterface } = await import("node:readline/promises");
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  const answer = (await rl.question(`\nDelete ${found.length === 1 ? "it" : `these ${found.length}`}? Type "yes" to delete: `)).trim().toLowerCase();
+  rl.close();
+  if (answer !== "yes") return say("Nothing was deleted.");
+  removeLegacyNativeHosts(found);
+  say("✔ Deleted.");
+}
 
 main().catch((e) => fail(e.message || String(e)));

@@ -3,6 +3,60 @@
 Notable changes to Fox Sake. Versions follow [semver](https://semver.org). Since 2.0.0 the add-on
 and the CLI share one version number.
 
+## 2.0.6 — 2026-12-05
+
+Security fixes from the December 2026 review of 2.0.5.
+
+### Changed
+
+- The README now describes accurately what the random ID protects against and when a replacement is
+  noticed, including the remaining blind spots.
+- Every converted extension now gets Fox Sake's small background script (the check described below), even
+  if it needs no other patches. An extension with no background of its own gets one that only holds it.
+
+### Security
+
+- **Fox Sake only reuses add-on IDs it created.** Before, any installed add-on with an ID shaped like
+  `<chromeId>-<16 hex>@foxsake` was taken as Fox Sake's, so someone who got you to install a file with such
+  an ID chose the "secret" ID your next real conversion would install over. Now an ID is only reused if
+  Fox Sake recorded it. Otherwise the conversion gets a new ID and installs separately, and the page shows a
+  red notice with a separate button (it asks twice) to use that ID anyway. The CLI needs `--adopt-id`.
+- **Fox Sake checks its own files.** The build lists the SHA-256 of every file in `integrity.json` and
+  prints the `.xpi`'s SHA-256. At startup Fox Sake compares its files with that list and shows a red warning
+  and badge if they differ. This only catches careless tampering.
+- **The page says where Fox Sake updates come from** (its GitHub releases page), warns never to install a
+  Fox Sake `.xpi` someone sends you, and shows this copy's version, install date and build fingerprint.
+- **`foxsake doctor`** finds the native helper registration Fox Sake 1.0 left behind and offers to delete it.
+- **Reports and CLI output hide the private part of each add-on's ID** (`<chromeId>-…@foxsake`), including
+  the after-manifest in the report, so sharing a report no longer gives away the ID. "Save .xpi" is now
+  "Save private backup (.xpi)", with a note that the file contains the private ID.
+- **Tighter install tokens.** The token that marks an install as Fox Sake's is saved when the conversion
+  finishes and armed by the Install click itself (no unawaited write before the page navigates). It lasts
+  5 minutes instead of 15 and is used up by its first match, so a second install of the same version isn't
+  taken as Fox Sake's. Within a minute of Fox Sake's own install, the extension also has to give the right
+  private value (below), so a swap right after a real install is caught at once.
+- **Same-version swaps are caught.** Every converted extension now carries a private random value, new for
+  each build, that it gives only to Fox Sake when asked. Fox Sake asks at startup and every 15 minutes and
+  warns if the answer is wrong or missing. A file built elsewhere can't know the value. (Something that can
+  read your profile folder can, so this isn't a complete guarantee.)
+- **"This update adds" is complete.** It now includes the sites an extension's content scripts run on (and
+  the website-bridge sites Fox Sake adds), and permissions that move from optional to required
+  ("now required"). Without an install record, it compares with the last conversion of the installed version.
+- **The full Public Suffix List decides which `externally_connectable` patterns are too broad.** Before, a
+  short built-in list let patterns such as `https://*.s3.amazonaws.com/*`, `*://*.eu.org/*` or
+  `https://*.ngrok.app/*` through, so after conversion any page on those hosts could message the extension.
+  Chrome ignores them. The list is vendored with its SHA-256 and date recorded in `scripts/build-assets.js`.
+- **Reports can't be hijacked by an extension's name or files.** Names, file paths and manifest values are
+  escaped, and the manifests are fenced with more backticks than any run inside them, so a name containing
+  backticks or HTML can't break out of its place in a shared report.
+- **Permission and key names like `hasOwnProperty` are treated as unknown** instead of matching built-in
+  JavaScript properties in Fox Sake's lookup tables.
+- **Hidden buttons stay hidden.** The page's button style overrode the browser's "hidden" setting, so
+  buttons Fox Sake meant to hide (for example the normal Install button on a downgrade) still showed. They
+  did nothing when clicked, but they were misleading. (Present since 2.0.4.)
+- **Dependencies:** `npm audit fix` updated `cross-spawn` and `node-forge` (both only used by the CLI's
+  `web-ext`, and neither reachable on macOS). `npm audit` reports no vulnerabilities.
+
 ## 2.0.5 — 2026-11-19
 
 Security fixes from the final review.

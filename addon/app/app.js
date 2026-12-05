@@ -5,9 +5,11 @@
 import { downloadCrx, parseExtensionId } from "../lib/core/webstore.js";
 import { safeFilePart } from "../lib/core/archive.js";
 import { checkReplacement } from "../lib/core/replace.js";
+import { idBase } from "../lib/core/ids.js";
 import {
-  convertedAddons, checkUpdates, sharedProfileRisks, idsForConversion, saveId, addedPermissions,
-  expectInstall, noteInstalled, checkReplacements, replacedAddons, trustReplacement, forgetAddon,
+  convertedAddons, checkUpdates, sharedProfileRisks, idsForConversion, unrecordedAddon, saveId, addedPermissions,
+  prepareInstall, armInstall, noteInstalled, checkReplacements, replacedAddons, trustReplacement, forgetAddon,
+  checkIntegrity,
 } from "./library.js";
 
 const $ = (id) => document.getElementById(id);
@@ -34,7 +36,8 @@ const MAX_REPORT_CHARS = 200_000;
 
 let browserName = "Firefox";
 let busy = false;
-let current = null; // { meta, installUrl, urls, confirm, older }
+let current = null; // { meta, installUrl, urls, confirm, older, token, armed }
+let lastRun = null; // { title, getPackage }: so a conversion can be redone with an adopted ID
 
 // --- conversion job -------------------------------------------------------------------------
 
@@ -57,21 +60,26 @@ function startJob(title) {
   $("job-result").hidden = true;
   $("install-hint").hidden = true;
   $("install-older").hidden = true;
+  $("id-conflict").hidden = true;
   setStatus("Starting…");
   setProgress(0, 0);
   $("job").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
-async function run(title, getPackage) {
+async function run(title, getPackage, { adoptId = null } = {}) {
   if (busy) return;
   busy = true;
+  lastRun = { title, getPackage };
   startJob(title);
   try {
     const pkg = await getPackage();
     setStatus("Converting…");
     setProgress(0, 0);
-    // Updates reuse the extension's existing Firefox ID; new extensions get a random one.
-    const result = await convertInWorker({ ...pkg, targetVersion: geckoVersion, knownIds: await idsForConversion() });
+    // Updates reuse the extension's existing Firefox ID if Fox Sake recorded it; new extensions get a
+    // random one. `adoptId` is an unrecorded add-on's ID the user chose to take over (asked twice).
+    const knownIds = await idsForConversion();
+    if (adoptId) knownIds[idBase(adoptId)] = adoptId;
+    const result = await convertInWorker({ ...pkg, targetVersion: geckoVersion, knownIds });
     await showResult(result, { fromStore: !!pkg.chromeId });
   } catch (e) {
     setProgress(false);
@@ -185,7 +193,7 @@ function replacementPlan(kind, installed, meta, fromStore) {
   }
 }
 
-async function showResult({ xpi, meta, report, classified }, { fromStore }) {
+async function showResult({ xpi, meta, report, classified, nonce }, { fromStore }) {
   setProgress(false);
   $("job-title").textContent = `${meta.name} ${meta.version}`;
 
@@ -201,7 +209,12 @@ async function showResult({ xpi, meta, report, classified }, { fromStore }) {
   });
   const plan = replacementPlan(kind, installed, meta, fromStore);
   setStatus(plan.status, plan.error ? "error" : "");
-  const added = installed ? addedPermissions(meta.permissions, record?.permissions, installed) : [];
+  // What the installed version declared: Fox Sake's install record, else the last conversion of that
+  // same version (saved with its report), else only what the browser says it was granted.
+  const { reports: saved = {} } = await browser.storage.local.get("reports");
+  const last = installed && saved[meta.geckoId]?.meta?.version === installed.version ? saved[meta.geckoId].meta : null;
+  const before = record?.permissions ? record : last?.permissions ? { permissions: last.permissions, permissionsFormat: last.permissionsFormat } : null;
+  const added = installed ? addedPermissions(meta.permissions, before?.permissions ?? null, installed, before?.permissionsFormat ?? 1) : [];
   $("perm-added").hidden = !added.length;
   $("perm-added").textContent = added.length ? `This update adds: ${added.join(", ")}` : "";
 
@@ -226,23 +239,63 @@ async function showResult({ xpi, meta, report, classified }, { fromStore }) {
   // A downgrade has no normal Install button, only the separate, clearly labeled one.
   $("install").hidden = !!plan.older;
   $("install").textContent = plan.button ?? "";
-  $("install").disabled = false;
+  $("install").disabled = true; // enabled once the install token is saved, below
   $("install-older").hidden = !plan.older;
   $("install-older").textContent = "Install older version…";
-  $("install-older").disabled = false;
+  $("install-older").disabled = true;
   $("report").textContent = report;
   $("job-result").hidden = false;
+  await showIdConflict(meta);
 
   const { reports = {} } = await browser.storage.local.get("reports");
   reports[meta.geckoId] = { meta, report: report.slice(0, MAX_REPORT_CHARS) };
   await browser.storage.local.set({ reports });
   await saveId(meta);
+  // The install token for this build (with its nonce), saved now and armed by the Install click.
+  current.token = await prepareInstall(meta, nonce);
+  $("install").disabled = false;
+  $("install-older").disabled = false;
 }
 
+// An installed add-on uses this extension's ID, but Fox Sake never recorded it as one of its own: it
+// may have been planted so that this conversion would update it (and Fox Sake would hand over the ID).
+// The conversion has its own new ID and installs next to it. Adopting the old ID asks twice.
+async function showIdConflict(meta) {
+  const other = meta.newId ? await unrecordedAddon(meta.idBase) : null;
+  $("id-conflict").hidden = !other;
+  if (!other) return;
+  current.adopt = { id: other.id, step: 0 };
+  $("id-conflict-text").textContent = `An add-on Fox Sake has no record of already uses this extension's ID: ` +
+    `${other.name} ${other.version}. Fox Sake didn't install it, so this conversion gets a new ID and installs as a ` +
+    `separate add-on. If you didn't install ${other.name} yourself (from a file or the command line), remove it in about:addons.`;
+  Object.assign($("adopt-id"), { textContent: "Use that add-on's ID instead…", disabled: false });
+}
+
+$("adopt-id").addEventListener("click", () => {
+  const a = current?.adopt;
+  if (!a || !lastRun) return;
+  const name = current.meta.name;
+  if (a.step === 0) {
+    a.step = 1;
+    warnFirst($("adopt-id"), `Using that ID makes this conversion an update of the add-on Fox Sake has no record of, and ` +
+      `Fox Sake will keep using it from now on. Only do this if you installed that add-on yourself, for example with ` +
+      `the command line. If someone sent you a file, don't.`, "Yes, I installed it myself");
+    return;
+  }
+  if (a.step === 1) {
+    a.step = 2;
+    warnFirst($("adopt-id"), `Last check: whoever made that add-on chose its ID, and from now on every update of ${name} ` +
+      `will install over it with all of its saved data. Click "Adopt its ID" to convert again with it.`, "Adopt its ID");
+    return;
+  }
+  run(lastRun.title, lastRun.getPackage, { adoptId: a.id });
+});
+
 function startInstall() {
-  // Tells the replacement watcher this install is Fox Sake's. Not awaited: the navigation has to
-  // happen inside the click, and the browser's prompts take far longer than this write.
-  expectInstall(current.meta);
+  if (!current.token) return; // still saving the conversion (a moment after it shows)
+  // Tells the replacement watcher this install is Fox Sake's: arms the token saved when the conversion
+  // finished. Synchronous (one write issued here, nothing read first), so it happens before navigating.
+  current.armed = armInstall(current.token);
   location.href = current.installUrl;
   const hint = $("install-hint");
   hint.className = "hint";
@@ -290,7 +343,7 @@ browser.management.onInstalled.addListener(async (info) => {
     $("install-older").disabled = true;
   }
   // Records Fox Sake's own installs (with the package fingerprint) and flags anyone else's.
-  await noteInstalled(info);
+  await noteInstalled(info, Date.now(), current?.armed ?? null);
   renderReplaced();
   refreshLibrarySoon();
 });
@@ -429,9 +482,30 @@ async function renderReplaced() {
     });
     return el("li", {},
       el("span", { className: "name", textContent: a.name }),
-      el("span", { className: "ver", textContent: `now ${a.version}` }),
+      el("span", { className: "ver", textContent: `now ${a.version}${a.reason ? `: ${a.reason}` : ""}` }),
       b);
   }));
+}
+
+// Fox Sake's own files compared with the list its build made. A mismatch shows a red card at the top.
+async function renderIntegrity() {
+  const r = await checkIntegrity().catch(() => null);
+  $("integrity").hidden = !r || r.ok;
+  $("integrity-list").replaceChildren(...(r?.problems ?? []).map((p) => el("li", { textContent: p })));
+  await renderSelf(r);
+}
+
+// Which copy of Fox Sake this is: version and install type from the browser, the install or update date
+// from Fox Sake's own record (the browser doesn't give add-ons that date), and the build fingerprint.
+async function renderSelf(integrity) {
+  const [self, { self: rec }] = await Promise.all([browser.management.getSelf(), browser.storage.local.get("self")]);
+  const parts = [`This copy: Fox Sake ${self.version}`];
+  if (self.installType && self.installType !== "normal") parts.push(`installed as "${self.installType}"`);
+  if (rec?.version === self.version && rec.at) {
+    parts.push(`${rec.reason === "update" ? "updated" : "installed"} ${new Date(rec.at).toLocaleString()}`);
+  }
+  if (integrity?.fingerprint) parts.push(`build fingerprint ${integrity.fingerprint.slice(0, 16)}…`);
+  $("self-info").textContent = parts.join(" · ") + ".";
 }
 
 $("check-updates").addEventListener("click", async () => {
@@ -464,6 +538,7 @@ browser.runtime.getBrowserInfo().then((i) => {
 renderLibrary();
 renderSharedProfile();
 checkReplacements().catch(() => {}).then(renderReplaced);
+renderIntegrity().catch(() => {});
 checkAccess();
 
 const wanted = /^#add=([a-p]{32})$/.exec(location.hash);
@@ -471,4 +546,4 @@ if (wanted) {
   history.replaceState(null, "", location.pathname);
   run("Converting…", fromStore(wanted[1]));
 }
-if (location.hash === "#replaced") history.replaceState(null, "", location.pathname); // the card is at the top
+if (location.hash === "#replaced" || location.hash === "#integrity") history.replaceState(null, "", location.pathname); // the card is at the top

@@ -5,22 +5,25 @@ import { compareVersions } from "./webstore.js";
 
 export const DEFAULT_TARGET = "140.0";
 
+// Own keys only: the names come from the extension's manifest, and `"constructor" in {}` is true.
+const has = (obj, key) => typeof key === "string" && Object.hasOwn(obj, key);
+
 export function createSupport(targetVersion = DEFAULT_TARGET) {
   const ok = (v) => v != null && compareVersions(v, targetVersion) <= 0;
   return {
     bcdVersion: support.bcdVersion,
     target: targetVersion,
     /** true / false / undefined (BCD doesn't know the key at all). */
-    manifestKey: (key) => (key in support.manifestKeys ? ok(support.manifestKeys[key]) : undefined),
+    manifestKey: (key) => (has(support.manifestKeys, key) ? ok(support.manifestKeys[key]) : undefined),
     manifestSubKey: (key, sub) => {
       const k = `${key}.${sub}`;
-      return k in support.manifestSubKeys ? ok(support.manifestSubKeys[k]) : undefined;
+      return has(support.manifestSubKeys, k) ? ok(support.manifestSubKeys[k]) : undefined;
     },
-    permission: (perm) => (perm in support.permissions ? ok(support.permissions[perm]) : undefined),
-    apiNamespace: (ns) => (ns in support.apis ? ok(support.apis[ns].__ns) : undefined),
+    permission: (perm) => (has(support.permissions, perm) ? ok(support.permissions[perm]) : undefined),
+    apiNamespace: (ns) => (has(support.apis, ns) ? ok(support.apis[ns].__ns) : undefined),
     apiMember: (ns, member) => {
-      const n = support.apis[ns];
-      if (!n || !(member in n)) return undefined;
+      const n = has(support.apis, ns) ? support.apis[ns] : null;
+      if (!n || !has(n, member)) return undefined;
       return ok(n[member]);
     },
     knownApiNamespaces: () => Object.keys(support.apis),

@@ -152,7 +152,7 @@ export function rewriteManifest(original, { files, chromeId, localId, support, k
         kept.push(perm);
       } else {
         const why = support.permission(perm) === false ? `Firefox ${support.target} doesn't support it` : "Firefox doesn't recognize it";
-        log(`${listKey}: ${perm}`, "removed", `${why} (MDN compat data).${PERMISSION_NOTES[perm] ? " " + PERMISSION_NOTES[perm] : ""}`, perm);
+        log(`${listKey}: ${perm}`, "removed", `${why} (MDN compat data).${typeof perm === "string" && Object.hasOwn(PERMISSION_NOTES, perm) && PERMISSION_NOTES[perm] ? " " + PERMISSION_NOTES[perm] : ""}`, perm);
       }
     }
     m[listKey] = kept;
@@ -169,7 +169,7 @@ export function rewriteManifest(original, { files, chromeId, localId, support, k
   // --- Top-level keys Firefox doesn't support ---
   for (const key of Object.keys(m)) {
     if (key === "browser_specific_settings" || key === "sidebar_action") continue;
-    if (key in KNOWN_DROPS) {
+    if (Object.hasOwn(KNOWN_DROPS, key)) {
       log(key, "removed", KNOWN_DROPS[key], original[key]);
       if (key === "import") warnings.push("This extension depends on a Chrome shared module (manifest 'import'). That cannot work in Firefox.");
       delete m[key];

@@ -1,6 +1,6 @@
 // Decides which compatibility shims an extension needs (based on the scan + manifest),
 // injects them, and rewrites hardcoded chrome-extension:// URLs. Only what's needed is added.
-import { shims as SHIM_SOURCES } from "./generated/assets.js";
+import { shims as SHIM_SOURCES, psl } from "./generated/assets.js";
 import { findPath, toBytes, toText } from "./archive.js";
 
 const DIR = "foxsake";
@@ -10,6 +10,7 @@ const PAGE_SHIM = `${DIR}/page-shim.js`;
 
 /** Every shim Fox Sake knows: which contexts it goes in, and why. */
 const PIECES = {
+  "foxsake-check": { file: "piece-foxsake-check.js", contexts: ["background"], why: "Answers Fox Sake's check with this build's private random value, so Fox Sake notices if the add-on is swapped for a file built somewhere else (always added)." },
   "id-remap": { file: "piece-id-remap.js", contexts: ["background", "page", "content"], why: "Messages addressed to the old Chrome ID are redirected to the extension's new Firefox ID." },
   "manifest-extras": { file: "piece-manifest-extras.js", contexts: ["background", "page", "content"], why: "chrome.runtime.getManifest() still returns the fields Fox Sake removed (e.g. update_url), so 'is this the store build?' checks keep passing." },
   "sw-globals": { file: "piece-sw-globals.js", contexts: ["background"], why: "Provides service-worker globals (self.registration, clients, skipWaiting, importScripts, install/activate events) in Firefox's background page." },
@@ -32,7 +33,7 @@ function assemble(pieceIds, context, config) {
   return `// Fox Sake compatibility shim (${context}). Generated; loaded before the extension's own code.
 (() => {
 "use strict";
-const FOXSAKE = ${JSON.stringify({ ...config, context })};
+const FOXSAKE = ${JSON.stringify({ ...config, nonce: context === "background" ? config.nonce : undefined, context })};
 ${SHIM_SOURCES["_prelude.js"]}
 ${body}
 })();
@@ -44,20 +45,37 @@ const withConfig = (file, config) => SHIM_SOURCES[file].replace("/*FOXSAKE_CONFI
 // Chrome ignores externally_connectable.matches entries that cover all sites or a whole public
 // suffix ("*://*/*", "*://*.com/*", "*://*.co.uk/*", "*://*.github.io/*"). Fox Sake does the same so a
 // pattern Chrome never honoured doesn't open the extension to every website after conversion.
-// Not the full Public Suffix List: single-label suffixes, the usual ccTLD second levels, and
-// shared hosting domains where anyone can get a subdomain.
-const SECOND_LEVEL = new Set(["co", "com", "net", "org", "gov", "edu", "ac", "or", "ne", "go", "gob", "gouv", "nic", "mil", "ltd", "plc", "sch", "nom", "info", "biz"]);
-const SHARED_HOSTS = new Set([
-  "github.io", "gitlab.io", "blogspot.com", "appspot.com", "herokuapp.com", "netlify.app", "vercel.app",
-  "pages.dev", "workers.dev", "web.app", "firebaseapp.com", "azurewebsites.net", "cloudfront.net",
-  "amazonaws.com", "glitch.me", "repl.co", "replit.app", "fly.dev", "onrender.com", "ngrok.io", "ngrok-free.app",
-]);
-const isPublicSuffix = (host) => {
-  const labels = host.toLowerCase().replace(/\.$/, "").split(".");
-  if (labels.length === 1) return true;
-  if (labels.length === 2 && SECOND_LEVEL.has(labels[0]) && /^[a-z]{2}$/.test(labels[1])) return true;
-  return SHARED_HOSTS.has(labels.join("."));
+// "Public suffix" means the full Public Suffix List, ICANN and private sections, with its wildcard and
+// exception rules, as in Chromium's externally_connectable.cc (INCLUDE_PRIVATE_REGISTRIES). The list is
+// vendored and compiled into generated/assets.js by scripts/build-assets.js.
+// On top of that, Fox Sake also drops a few shared hosts where anyone can get a subdomain but that
+// aren't (or are no longer) on the list. That is stricter than Chrome, which only costs websites on
+// those hosts the ability to message the extension.
+const EXTRA_SHARED = new Set(["amazonaws.com", "glitch.me"]);
+let PSL_SETS = null;
+const pslSets = () => (PSL_SETS ??= {
+  rules: new Set(psl.rules.split("\n")),
+  wildcards: new Set(psl.wildcards.split("\n")),
+  exceptions: new Set(psl.exceptions.split("\n")),
+});
+const toAsciiHost = (host) => {
+  try { return new URL(`http://${host}/`).hostname; } catch { return host.toLowerCase(); }
 };
+
+/** True if `host` is a public suffix (PSL rules, the implicit "*" rule, and Fox Sake's extras). */
+export function isPublicSuffix(host) {
+  const h = toAsciiHost(String(host).replace(/\.$/, "")).replace(/\.$/, "");
+  if (!h) return true;
+  const labels = h.split(".");
+  if (labels.length === 1) return true; // the list's implicit "*" rule: every TLD
+  const { rules, wildcards, exceptions } = pslSets();
+  if (exceptions.has(h)) return false; // e.g. !www.ck
+  if (rules.has(h) || wildcards.has(labels.slice(1).join("."))) return true;
+  if (EXTRA_SHARED.has(h)) return true;
+  // Blogger's country domains (blogspot.co.uk, blogspot.de, …) left the list, but anyone can still get a blog.
+  return labels[0] === "blogspot" && isPublicSuffix(labels.slice(1).join("."));
+}
+
 export function tooBroadForExternal(pattern) {
   if (pattern === "<all_urls>") return true;
   const m = /^[^:/]+:\/\/([^/]*)/.exec(pattern);
@@ -75,7 +93,7 @@ const matchesDocs = (patterns = []) =>
  * Plans and applies shims. Mutates `files` and `manifest`.
  * @returns {{applied: Array<{id:string, why:string, where:string[]}>, notes: string[], urlRewrites: Array}}
  */
-export function applyShims({ files, manifest, original, findings, background, chromeId, geckoId }) {
+export function applyShims({ files, manifest, original, findings, background, chromeId, geckoId, nonce }) {
   const has = (id) => findings.has(id);
   const origPerms = [...(original.permissions ?? []), ...(original.optional_permissions ?? [])];
   const applied = [];
@@ -83,6 +101,8 @@ export function applyShims({ files, manifest, original, findings, background, ch
   const pieces = [];
   const need = (id, reason) => { if (!pieces.includes(id)) { pieces.push(id); applied.push({ id, why: PIECES[id].why, trigger: reason, where: PIECES[id].contexts }); } };
 
+  // Always first, so its check message is filtered before any other piece or the extension's code sees it.
+  need("foxsake-check", "every converted add-on (Fox Sake's replacement check)");
   if (has("hardcodedId") && chromeId) need("id-remap", "its own Chrome ID appears in the code");
   const extras = {};
   for (const k of ["update_url", "key", "minimum_chrome_version"]) if (original[k] !== undefined) extras[k] = original[k];
@@ -102,12 +122,13 @@ export function applyShims({ files, manifest, original, findings, background, ch
   const ecDropped = ecDeclared.filter((p) => tooBroadForExternal(p));
   if (ecDropped.length) notes.push(`Ignored externally_connectable.matches ${ecDropped.join(", ")}: Chrome doesn't allow patterns that cover all sites or a whole domain suffix, so these never worked there either.`);
   if (ecMatches.length) need("external", "manifest allows websites to message it (externally_connectable)");
-  if (ec?.ids?.length) notes.push("externally_connectable.ids (messages from other extensions) works natively in Firefox, but other extensions must use this add-on's new ID (" + (geckoId ?? "?") + ").");
+  if (ec?.ids?.length) notes.push("externally_connectable.ids (messages from other extensions) works natively in Firefox, but other extensions must use this add-on's new Firefox ID (" + (geckoId ?? "?") + "; the full ID is shown in about:debugging).");
 
   if (pieces.includes("offscreen") && !background) notes.push("Uses chrome.offscreen but has no background script; the offscreen shim only works from the background.");
 
   const config = {
     chromeId,
+    nonce: nonce ?? null,
     externalMatches: ecMatches,
     manifestExtras: extras,
     swEntry: background?.entry ?? null,
@@ -120,6 +141,11 @@ export function applyShims({ files, manifest, original, findings, background, ch
     files.set(BG_SHIM, toBytes(bgShim));
     if (manifest.background?.scripts) manifest.background.scripts.unshift(BG_SHIM);
     else if (manifest.background?.page) injectScriptTag(files, manifest.background.page, BG_SHIM);
+    else if (!manifest.background) {
+      // No background of its own: the check needs somewhere to run.
+      manifest.background = { scripts: [BG_SHIM] };
+      notes.push("Added a small background script so the extension can answer Fox Sake's replacement check; the extension itself has none.");
+    }
   }
 
   // --- content scripts (isolated world only) ---

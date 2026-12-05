@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { readZip } from "../core/archive.js";
+import { mdText, mdCode } from "../core/report.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const WEB_EXT = join(ROOT, "node_modules", ".bin", "web-ext");
@@ -52,7 +53,7 @@ const AMO_ONLY = {
 };
 
 export function renderLint(lint) {
-  if (lint.failed) return `## web-ext lint\n\nLint could not run: ${lint.failed}\n`;
+  if (lint.failed) return `## web-ext lint\n\nLint could not run: ${mdText(lint.failed)}\n`;
   const group = (list) => {
     const by = new Map();
     for (const m of list) {
@@ -69,7 +70,8 @@ export function renderLint(lint) {
     const g = group(list);
     if (!g.length) continue;
     md += `**${label}:**\n\n`;
-    for (const x of g.slice(0, 15)) md += `- \`${x.code}\` ×${x.count}: ${String(x.message).replace(/\n/g, " ")}${x.files.size ? ` (e.g. ${[...x.files].slice(0, 2).join(", ")})` : ""}${AMO_ONLY[x.code] ? ` *(Harmless here: ${AMO_ONLY[x.code]}.)*` : ""}\n`;
+    // Messages and file names can quote the package, so they're escaped (see report.js).
+    for (const x of g.slice(0, 15)) md += `- ${mdCode(x.code)} ×${x.count}: ${mdText(x.message)}${x.files.size ? ` (e.g. ${[...x.files].slice(0, 2).map(mdCode).join(", ")})` : ""}${Object.hasOwn(AMO_ONLY, x.code) ? ` *(Harmless here: ${AMO_ONLY[x.code]}.)*` : ""}\n`;
     md += "\n";
   }
   return md;

@@ -6,6 +6,7 @@
 // Nothing is minified or transpiled: the only change to copied files is pointing the core's
 // `import ... from "fflate"` at the bundled copy.
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -50,10 +51,25 @@ for (const [p, bytes] of files) {
   }
 }
 
+// integrity.json: the SHA-256 of every other file in the add-on. At startup the add-on fetches its own
+// files and compares (checkIntegrity() in app/library.js). This only catches careless tampering: whoever
+// replaces Fox Sake can replace this list and the check too. Its own hash is the "build fingerprint"
+// the page shows, which can be compared with the one published with a release.
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+const INTEGRITY = "integrity.json";
+files.delete(INTEGRITY);
+const integrity = { files: Object.fromEntries([...files.keys()].sort().map((p) => [p.split("\\").join("/"), sha256(files.get(p))])) };
+const integrityBytes = new TextEncoder().encode(JSON.stringify(integrity, null, 2) + "\n");
+writeFileSync(join(DIST, INTEGRITY), integrityBytes);
+files.set(INTEGRITY, integrityBytes);
+
 const { version } = JSON.parse(readFileSync(join(DIST, "manifest.json"), "utf8"));
 const xpi = join(OUT, `foxsake-${version}.xpi`);
-writeFileSync(xpi, writeZip(files));
+const xpiBytes = writeZip(files);
+writeFileSync(xpi, xpiBytes);
 console.log(`✔ ${relative(process.cwd(), xpi) || xpi} (${files.size} files)`);
+console.log(`  SHA-256 of the .xpi:  ${sha256(xpiBytes)}`);
+console.log(`  Build fingerprint:    ${sha256(integrityBytes)} (shown on Fox Sake's page)`);
 
 if (process.argv.includes("--source")) {
   const src = join(OUT, `foxsake-${version}-source.zip`);

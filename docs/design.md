@@ -56,7 +56,24 @@ The Firefox ID decides which installed add-on a conversion replaces, and so whos
 
 The Firefox ID is `<base>-<16 random hex>@foxsake` (`src/core/ids.js`). The random part is picked the first
 time an extension is converted and saved (`storage.local.ids` in the add-on, `out/ids.json` in the CLI), and
-every later conversion reuses the ID of the installed copy, so updates keep its data. It has to be random:
+every later conversion reuses the ID of the installed copy, so updates keep its data.
+
+An installed ID is only reused if Fox Sake recorded it as its own (`reusableIds()` in `src/core/ids.js`):
+in the add-on, a value of `storage.local.ids` or a key of `storage.local.reports`; in the CLI, a value of
+`out/ids.json` or a key of `out/registry.json`. Anyone can install an `.xpi` called
+`<chromeId>-0000000000000000@foxsake`; if Fox Sake adopted every installed ID of the right shape, that
+person would choose the "secret" ID, and the user's next real conversion would install over their add-on as
+a plain "Update". An unrecorded add-on with the same base doesn't lend its ID: the conversion gets a fresh
+random ID and installs next to it. The page shows a red notice ("An add-on Fox Sake has no record of
+already uses this extension's ID") with a separate button that asks twice before adopting that ID anyway;
+the CLI prints the same explanation and only adopts it with `--adopt-id`. Add-ons converted before 2.0.5
+(`<chromeId>@foxsake`) keep working as long as they are in `reports` or the registry.
+
+The random part is a secret, so it's hidden wherever a person might share it (`redactId()` /
+`redactText()`): the report shows `<base>-…@foxsake` everywhere, the after-manifest and the manifest-changes
+table included, and so does the CLI's terminal output. The full ID stays in Fox Sake's own storage
+(`storage.local`, `out/ids.json`, `out/registry.json`) and in the `.xpi`, which the page offers as
+"Save private backup (.xpi)" with a note not to share it. It has to be random:
 with signing off, Firefox installs any `.xpi` that carries an existing ID as an update of that add-on, data
 included, and a Chrome ID is public. Add-ons converted before 2.0.5 keep `<base>@foxsake`, since a new ID
 would mean starting with empty storage; the watcher below covers them.
@@ -67,18 +84,39 @@ Fox Sake can't stop someone from installing a ready-made `.xpi` with a converted
 undo it either: `management.setEnabled` only works on themes (and on add-ons installed by enterprise policy),
 and there is no way for one add-on to uninstall another. So it detects and tells:
 
-- Before navigating to the install blob, the page saves a token `{version, sha256, permissions, expires}`
-  (15 minutes) in `storage.local.pending`.
+- **Install tokens.** When a conversion finishes, the page saves an unarmed token
+  `{version, sha256, permissions, nonce}` under `storage.local["pending:<id>"]`. The Install click arms it
+  (`expires` = 5 minutes later) with a single storage write issued synchronously in the click, before the
+  page navigates to the install blob; nothing is read first, so nothing is left waiting. The page also keeps
+  its own copy of the armed token.
 - `management.onInstalled`, in the background and on the page, accepts an install of a converted add-on
-  only with a matching token, and records it in `installs`. Anything else goes into `flagged`: the badge
-  turns into a red "!" and the background opens the page, whose red card tells the user to remove the add-on
-  in `about:addons` unless they installed it themselves. "I installed it myself" asks twice.
+  only with an armed, unexpired token for that version, and uses the token up on its first match. A
+  "seen" marker (`storage.local.seen`, 60 seconds) lets the other listener, which sees the same event,
+  agree, but only if the add-on then answers with the nonce just recorded: a second install of the same
+  version moments later (a swap) looks identical otherwise. A test in Zen showed exactly that before the
+  check was added. The install is recorded in `installs` (with the build's nonce). Anything else goes into `flagged`:
+  the badge turns into a red "!" and the background opens the page, whose red card tells the user to remove
+  the add-on in `about:addons` unless they installed it themselves. "I installed it myself" asks twice.
 - The browser doesn't promise to wake an idle event page for other add-ons' installs, so the background also
-  compares installed versions with `installs` at startup and every 15 minutes (`checkReplacements()`).
-  An add-on seen for the first time is taken as it is. This check can't see a same-version replacement; the
-  event listener can.
+  checks at startup and every 15 minutes (`checkReplacements()`). An add-on seen for the first time is taken
+  as it is.
+  - A version change without an armed token is flagged.
+  - **Same-version swaps.** Every converted package carries a random 128-bit nonce, new for every build, in
+    `foxsake/source.json` and in the background shim (`src/shims/piece-foxsake-check.js`, added to every
+    conversion; an extension without a background gets one that only holds the shims). The shim answers a
+    `runtime.sendMessage` from sender ID `button@foxsake` with the nonce and hides that message from the
+    extension's own `onMessageExternal` listeners. Fox Sake keeps the nonce in `installs`, never in the
+    report or in `reports[...].meta`. `checkReplacements()` asks each tracked, enabled add-on; a wrong
+    answer, or no answer twice in a row (5 seconds apart), is flagged. A file built elsewhere can't know the
+    nonce. (A self-reported hash would prove nothing: the swapped add-on controls its own answer.)
+- **Limits.** Anything that can read the profile folder (a local program, a backup) can copy the nonce
+  from the installed `.xpi` or Fox Sake's storage and build a swap that answers correctly. So can whoever
+  has the add-on's "private backup" `.xpi`. Add-ons converted before 2.0.6, and ones the user confirmed
+  with "I installed it myself", have no nonce on record and only get the version check until Fox Sake
+  installs them again. Disabled add-ons can't answer and are checked once they're enabled. An extension
+  page that answers external messages itself before the background does could cause a false warning.
 - Installs made with the CLI aren't seen by the add-on, so they're flagged if the add-on also tracks that
-  extension. "I installed it myself" clears it.
+  extension, including a same-version reinstall (it has a new nonce). "I installed it myself" clears it.
 
 ## Replacing an installed add-on
 
@@ -140,8 +178,14 @@ Notable details:
   `chrome.runtime.sendMessage`, so several converted extensions can share a page. The
   background hides bridged messages from ordinary `onMessage` listeners. Patterns Chrome
   refuses (`<all_urls>`, a `*` host, or `*.` followed by a public suffix such as `com`, `co.uk` or
-  `github.io`) are dropped and listed in the report. The suffix check is a short built-in list,
-  not the full Public Suffix List.
+  `github.io`) are dropped and listed in the report. The suffix check uses the full Public Suffix List,
+  ICANN and private sections, with its wildcard and exception rules, as Chromium does
+  (`INCLUDE_PRIVATE_REGISTRIES` in `externally_connectable.cc`). The list is vendored in
+  `vendor/public_suffix_list.dat`; `scripts/build-assets.js` checks it against the SHA-256 and date recorded
+  there and compiles it into `generated/assets.js`. Fox Sake also drops a few shared hosts that aren't on the
+  list (`amazonaws.com`, `glitch.me`, `blogspot.<suffix>`), which is stricter than Chrome.
+- **foxsake-check**: added to every conversion; answers Fox Sake's replacement check (see
+  "Replacements Fox Sake didn't make").
 
 ## Hardening
 
@@ -153,8 +197,17 @@ Notable details:
   against the extension's `externally_connectable` patterns.
 - `scripts/zen-driver.js` refuses requests that carry an `Origin` header or lack `x-foxsake-driver: 1`,
   so web pages can't use it (a custom header forces a CORS preflight, which it never answers).
-- `npm audit` reports low-severity `deepmerge` advisories inside `web-ext`'s linter; the suggested
-  "fix" downgrades web-ext seven major versions, so it's left as is.
+- Lookups in Fox Sake's own tables keyed by manifest content (the BCD support table, `KNOWN_DROPS`,
+  permission notes, report titles) use `Object.hasOwn`, so a permission or key called `hasOwnProperty`,
+  `constructor` or `__proto__` is treated as unknown instead of matching `Object.prototype`.
+- The report escapes everything that comes from the package: names and plain text are backslash-escaped
+  (Markdown punctuation and `<`, `>`), file paths, snippets and manifest values are code spans, and the
+  before/after manifests are fenced with more backticks than any run inside them, so a name containing
+  `` ``` `` can't close the fence. The CLI's lint section does the same.
+- `npm audit`: on 2026-12-05 `npm audit fix` updated `cross-spawn` (used by `eslint` inside `web-ext`'s
+  linter) to 7.1.2 and `node-forge` (used by `@devicefarmer/adbkit`, for Firefox on Android) to 1.4.4.
+  Neither was reachable on macOS: the `cross-spawn` advisories are about Windows, and Fox Sake never talks
+  to Android devices. `npm audit` now reports 0 vulnerabilities.
 
 ## Compatibility testing
 
@@ -201,10 +254,16 @@ bundled copy). The flow:
   newer versions, and a store download is still checked against the installed version, so the store can't
   roll an extension back.
 - When a conversion would update an installed add-on, the page shows the permissions it adds in red
-  ("This update adds: `<all_urls>`, `cookies`"): it compares every permission the new manifest declares
-  (required and optional, API and host) with what the installed version declared when Fox Sake installed it,
-  or, without that record, with what the browser reports it has now. The CLI prints the same line, reading
-  the installed version's manifest from the profile.
+  ("This update adds: `<all_urls>`, `cookies (now required)`"). `declaredPermissions()` lists every
+  permission the new manifest declares: required and optional, API and host, and content-script match
+  patterns as host access (including the website-bridge patterns Fox Sake adds), since a content script on
+  `<all_urls>` reads and changes every site. `newPermissions()` (`src/core/replace.js`) compares that with
+  what the installed version declared: Fox Sake's install record, else the saved report of the last
+  conversion of that same version, else what the browser reports it was granted. A permission that moves
+  from optional to required counts as added ("now required"). Lists recorded before 2.0.6
+  (`permissionsFormat` < 2) don't include content-script sites, so the granted permissions are added to
+  them to avoid false alarms. The CLI prints the same line, reading the installed version's manifest from
+  the profile.
 - The page also lists other add-ons in the profile that aren't Fox Sake conversions and either use
   `nativeMessaging` or have host access to every site (`<all_urls>`, `*://*/*`), with a notice to use a
   separate profile: with signing off, their files could be swapped without the browser noticing. It only
@@ -219,3 +278,31 @@ bundled copy). The flow:
 - The Gecko version used for compatibility decisions comes from `rv:` in the user agent.
 
 What the CLI does that the add-on doesn't: run `web-ext lint` (Node-only) before installing.
+
+## Fox Sake's own ID and updates
+
+Fox Sake's ID, `button@foxsake`, is fixed and public, and while signing is off any `.xpi` with that ID
+installs as an update of Fox Sake and inherits its `storage.local`, which holds every converted
+extension's private ID (`ids`, `reports`). The replacement watcher skips Fox Sake itself, so a fake
+"Fox Sake update" would get all of those IDs and a trusted page for pushing replacements. The code can only
+make that harder, not impossible:
+
+- **Self-integrity check.** `scripts/build-addon.js` writes `integrity.json`, the SHA-256 of every other
+  file in the add-on, and prints the `.xpi`'s SHA-256 and the "build fingerprint" (the SHA-256 of
+  `integrity.json`). An add-on can't read its own files from disk, so at startup the background (and the
+  page, when opened) fetches each listed file from its own `moz-extension://` URL, hashes it with WebCrypto
+  and compares (`checkIntegrity()` in `app/library.js`). A mismatch, a missing file or a missing list shows
+  a red card and sets the red "!" badge. This only catches careless tampering: whoever replaces Fox Sake can
+  replace the list and the check too.
+- **One update channel.** The page always shows where Fox Sake updates come from (the GitHub releases page
+  named in the README) and says never to install a Fox Sake `.xpi` someone sends. It shows this copy's
+  version and install type from `management.getSelf()`, the install or update date Fox Sake recorded in
+  `runtime.onInstalled` (the browser doesn't give add-ons that date), and the start of the build fingerprint.
+- **`foxsake doctor`.** Fox Sake 1.0 registered a native messaging helper (`foxsake.json` in
+  `~/Library/Application Support/Mozilla/NativeMessagingHosts` and `.../zen/NativeMessagingHosts`, with a
+  launcher in `out/native/`) that `button@foxsake` may start. `foxsake doctor` lists any that are left and
+  deletes them only after you type "yes".
+
+The real fix is for Fox Sake itself to be signed by Mozilla, with automatic updates, so that a file someone
+sends can't install over it; see HANDOFF.md.
+

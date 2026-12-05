@@ -102,3 +102,46 @@ test("the converter page never changes other add-ons", () => {
     assert.doesNotMatch(src, /management\.(setEnabled|uninstall)\b/, f);
   }
 });
+
+test("the add-on build lists the SHA-256 of every file in integrity.json (review 2026-12, finding 2)", async () => {
+  const { createHash } = await import("node:crypto");
+  const out = execFileSync(process.execPath, [join(ROOT, "scripts", "build-addon.js")], { encoding: "utf8" });
+  const xpiBytes = readFileSync(join(ROOT, "out", `foxsake-${FOXSAKE_VERSION}.xpi`));
+  assert.match(out, new RegExp(`SHA-256 of the \\.xpi: +${createHash("sha256").update(xpiBytes).digest("hex")}`));
+  const files = readZip(xpiBytes);
+  const { files: list } = JSON.parse(toText(files.get("integrity.json")));
+  assert.deepEqual(Object.keys(list).sort(), [...files.keys()].filter((p) => p !== "integrity.json").sort());
+  for (const [p, sha] of Object.entries(list)) assert.equal(createHash("sha256").update(files.get(p)).digest("hex"), sha, p);
+});
+
+test("foxsake doctor finds Fox Sake 1.0 helper registrations (review 2026-12, finding 2)", async () => {
+  const { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { findLegacyNativeHosts, removeLegacyNativeHosts, nativeHostDirs } = await import("../src/node/doctor.js");
+  const home = mkdtempSync(join(tmpdir(), "foxsake-home-"));
+  const out = join(home, "out");
+  try {
+    assert.deepEqual(findLegacyNativeHosts({ home, out }), []);
+    const reg = JSON.stringify({ name: "foxsake", path: "/x/foxsake-host.sh", type: "stdio", allowed_extensions: ["button@foxsake"] });
+    for (const d of nativeHostDirs(home)) {
+      mkdirSync(d, { recursive: true });
+      writeFileSync(join(d, "foxsake.json"), reg);
+      writeFileSync(join(d, "zenbridge.json"), "{}");
+    }
+    mkdirSync(join(out, "native"), { recursive: true });
+    writeFileSync(join(out, "native", "foxsake-host.sh"), "#!/bin/sh\n");
+    const found = findLegacyNativeHosts({ home, out });
+    assert.equal(found.length, 3);
+    assert.match(found[0].what, /starts \/x\/foxsake-host\.sh for button@foxsake/);
+    removeLegacyNativeHosts(found);
+    assert.deepEqual(findLegacyNativeHosts({ home, out }), []);
+    for (const d of nativeHostDirs(home)) assert.ok(existsSync(join(d, "zenbridge.json")), "other helpers are left alone");
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("hidden elements stay hidden even when their style sets display (found in a Zen test, 2026-12)", () => {
+  const css = readFileSync(join(ROOT, "addon", "app", "app.css"), "utf8");
+  assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;?\s*\}/);
+});

@@ -178,3 +178,39 @@ test("offscreen documents must be pages inside the extension (FS-4)", async () =
   await off.closeDocument();
   await off.createDocument({ url: `${ROOT}off.html`, reasons: ["DOM_PARSER"], justification: "t" });
 });
+
+// Review 2026-12, finding 6: the full Public Suffix List (ICANN and private sections) decides what's too broad.
+test("externally_connectable wildcards on any public suffix are dropped (full Public Suffix List)", async () => {
+  const { tooBroadForExternal, isPublicSuffix } = await import("../src/core/shims.js");
+  const dropped = [
+    "https://*.s3.amazonaws.com/*", "*://*.pp.ua/*", "*://*.eu.org/*", "https://*.blogspot.co.uk/*",
+    "https://*.trycloudflare.com/*", "https://*.ngrok.app/*", "https://*.surge.sh/*", "*://*.github.io/*", "*://*.co.uk/*",
+    "https://*.foo.kawasaki.jp/*", // wildcard rule *.kawasaki.jp
+    "https://*.xn--55qx5d.cn/*", "https://*.公司.cn/*", // an internationalized ICANN suffix, punycode and Unicode
+  ];
+  for (const p of dropped) assert.equal(tooBroadForExternal(p), true, p);
+  const kept = ["https://*.example.com/*", "https://app.example.com/*", "https://*.city.kawasaki.jp/*", "https://*.google.com/*", "https://github.io/*"];
+  for (const p of kept) assert.equal(tooBroadForExternal(p), false, p);
+  assert.equal(isPublicSuffix("city.kawasaki.jp"), false, "exception rule !city.kawasaki.jp");
+  assert.equal(isPublicSuffix("CO.UK."), true, "case and trailing dot");
+
+  const mk = (matches) => makeZip({
+    "manifest.json": JSON.stringify({ manifest_version: 3, name: "x", version: "1", background: { service_worker: "sw.js" }, externally_connectable: { matches } }),
+    "sw.js": "chrome.runtime.onMessageExternal.addListener(() => {});",
+  });
+  const r = await convert(mk([...dropped, "https://*.example.com/*"]), { targetVersion: "140.0" });
+  const m = JSON.parse(toText(readZip(r.xpi).get("manifest.json")));
+  const bridge = m.content_scripts.filter((c) => c.js.some((j) => j.startsWith("foxsake/external-")));
+  for (const c of bridge) assert.deepEqual(c.matches, ["https://*.example.com/*"]);
+});
+
+test("the vendored Public Suffix List matches the hash recorded in build-assets.js", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { createHash } = await import("node:crypto");
+  const { psl } = await import("../src/core/generated/assets.js");
+  const root = new URL("..", import.meta.url);
+  const recorded = /sha256: "([0-9a-f]{64})"/.exec(readFileSync(new URL("scripts/build-assets.js", root), "utf8"))[1];
+  assert.equal(createHash("sha256").update(readFileSync(new URL("vendor/public_suffix_list.dat", root))).digest("hex"), recorded);
+  assert.equal(psl.sha256, recorded);
+  assert.ok(psl.rules.split("\n").length > 9000, "the whole list, not a short one");
+});

@@ -53,3 +53,6 @@ pre { max-height: 420px; overflow: auto; padding: 12px; background: var(--bg); b
 .warn-card p { margin: 0 0 12px; }
 code { font-size: 13px; }
 @media (max-width: 520px) { form { flex-direction: column; } }
+
+/* Buttons and other elements set their own display, which would otherwise override the hidden attribute. */
+[hidden] { display: none !important; }

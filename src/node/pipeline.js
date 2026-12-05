@@ -7,10 +7,10 @@ import { parseExtensionId } from "../core/webstore.js";
 import { writeZip, safePath, safeFilePart } from "../core/archive.js";
 import { downloadCrx, readLocal } from "./fetch-crx.js";
 import { lintXpi, renderLint } from "./lint.js";
-import { OUT, ORIGINALS, ensureDirs, recordConversion, loadIds, saveId } from "./library.js";
-import { knownIds } from "../core/ids.js";
+import { OUT, ORIGINALS, ensureDirs, recordConversion, loadIds, saveId, loadRegistry } from "./library.js";
+import { reusableIds, redactId, redactText } from "../core/ids.js";
 import { zenGeckoVersion, installedAddons, openInZen, addonFileMtime, installedPackageSha256, installedPermissions } from "./zen.js";
-import { checkReplacement } from "../core/replace.js";
+import { checkReplacement, newPermissions } from "../core/replace.js";
 
 /** Where progress messages go (printed by default; tests can redirect them). */
 export const output = { say: (...a) => console.log(...a) };
@@ -49,16 +49,36 @@ function zipFolder(dir) {
   return writeZip(files);
 }
 
+/**
+ * Which Firefox IDs a CLI conversion may reuse. Only IDs Fox Sake recorded count: the values of
+ * out/ids.json and the keys of out/registry.json. An installed add-on with an @foxsake ID that isn't
+ * recorded (someone may have planted it) is only reused with --adopt-id (`adopt`).
+ * @returns {{known: Object<string, string>, unrecorded: Object<string, string>}}
+ */
+export function idsForCli({ installed = [], saved = loadIds(), registry = Object.keys(loadRegistry().extensions ?? {}), adopt = false } = {}) {
+  return reusableIds(installed, saved, registry, { adopt });
+}
+
 /** Converts and writes out/<slug>-<version>.xpi + out/<slug>.report.md. Returns paths + meta. */
 export async function doConvert(input, opts = {}) {
   const pkg = await obtain(input);
   ensureDirs();
   const gecko = zenGeckoVersion();
   say("⚙ Converting…");
-  // Updates reuse the extension's Firefox ID (installed in Zen, or picked on an earlier run).
-  const ids = knownIds([...installedAddons().keys()], loadIds());
-  const result = await convert(pkg.bytes, { chromeId: pkg.chromeId, targetVersion: gecko ?? undefined, source: pkg.source, knownIds: ids });
+  // Updates reuse the extension's Firefox ID (installed in Zen, or picked on an earlier run), but
+  // only if Fox Sake recorded it as its own.
+  const ids = idsForCli({ installed: [...installedAddons().keys()], adopt: !!opts["adopt-id"] });
+  const result = await convert(pkg.bytes, { chromeId: pkg.chromeId, targetVersion: gecko ?? undefined, source: pkg.source, knownIds: ids.known });
   const { meta } = result;
+  const other = ids.unrecorded[meta.idBase];
+  if (other && other === meta.geckoId) {
+    say(`⚠ Using the ID of an installed add-on Fox Sake has no record of (--adopt-id). It will be updated in place and keep its data.`);
+  } else if (other) {
+    say(`⚠ An add-on Fox Sake has no record of already uses this extension's ID (${redactId(other)}).`);
+    say(`  Fox Sake didn't install it, so someone may have planted it to receive this extension's updates and data.`);
+    say(`  This conversion gets a new ID and installs as a separate add-on. If you installed that add-on yourself,`);
+    say(`  run the same command with --adopt-id to update it instead. Otherwise remove it in Zen (about:addons).`);
+  }
   saveId(meta);
   if (pkg.downloaded) writeFileSync(join(ORIGINALS, `${safeFilePart(meta.chromeId)}-${safeFilePart(meta.version)}.crx`), pkg.bytes);
 
@@ -78,11 +98,11 @@ export async function doConvert(input, opts = {}) {
     meta.lint = { errors: lint.errors.length, warnings: lint.warnings.length, blocking };
   }
   const reportPath = join(OUT, `${safeFilePart(meta.slug)}.report.md`);
-  writeFileSync(reportPath, report);
+  writeFileSync(reportPath, redactText(report, meta.geckoId)); // the lint part could quote the ID
   recordConversion(meta, { xpiPath, reportPath, source: pkg.source, sourceKind: pkg.downloaded ? "webstore" : "file" });
 
   say(`\n✔ ${meta.name} ${meta.version} → ${relative(process.cwd(), xpiPath) || xpiPath}`);
-  say(`  Firefox ID: ${meta.geckoId}`);
+  say(`  Firefox ID: ${redactId(meta.geckoId)} (the random part is private; it's in out/ids.json)`);
   say(`  Shims: ${meta.shims.length ? meta.shims.join(", ") : "none needed"}`);
   if (meta.unsupported.length) say(`  ⚠ Won't work in Firefox: ${meta.unsupported.join("; ")}`);
   if (meta.lint) say(`  Lint: ${meta.lint.errors} error(s), ${meta.lint.warnings} warning(s)`);
@@ -106,7 +126,7 @@ export function assertInstallable(meta) {
  */
 export function assertReplaceable(meta, installed, { fromStore = false, allowDowngrade = false, replace = false } = {}) {
   const check = checkReplacement({ installed, incoming: { version: meta.version, sha256: meta.packageSha256 ?? null }, fromStore });
-  const name = meta.name ?? meta.geckoId;
+  const name = meta.name ?? redactId(meta.geckoId);
   if (check.kind === "downgrade" && !allowDowngrade) {
     throw new Error(`Not installing: ${name} ${installed.version} is installed and this is the older ${meta.version}. ` +
       `Older versions can have security holes that were fixed later, and this one would get all of the installed version's ` +
@@ -124,11 +144,13 @@ export function assertReplaceable(meta, installed, { fromStore = false, allowDow
   return check;
 }
 
-/** Permissions in `next` that `before` (the installed version's, or null if unknown) doesn't have. */
+/**
+ * Permissions in `next` that `before` (what the installed version's manifest declares, read from the
+ * profile, or null if unknown) doesn't have. Optional → required shows as "(now required)".
+ */
 export function addedPermissions(next, before) {
   if (!before) return [];
-  const had = new Set(before);
-  return next.filter((p) => !had.has(p) && !had.has(`${p} (optional)`));
+  return newPermissions(next, before);
 }
 
 export async function installAndWait(xpiPath, meta, opts = {}) {

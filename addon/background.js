@@ -1,7 +1,7 @@
 // Fox Sake background: opens the converter page (from the toolbar button or the Web Store
 // button), once a day checks whether converted extensions have a newer store version, and watches
 // for converted extensions being replaced by files Fox Sake didn't install.
-import { checkUpdates, noteInstalled, checkReplacements, forgetAddon, updateBadge } from "./app/library.js";
+import { checkUpdates, noteInstalled, checkReplacements, forgetAddon, updateBadge, checkIntegrity, noteSelfInstalled } from "./app/library.js";
 
 const ID_RE = /^[a-p]{32}$/;
 const STORE = "https://chromewebstore.google.com/";
@@ -43,7 +43,10 @@ function schedule() {
   browser.alarms.create("foxsake-updates", { delayInMinutes: 5, periodInMinutes: 24 * 60 });
   browser.alarms.create("foxsake-watch", { delayInMinutes: 1, periodInMinutes: 15 });
   watch();
+  // Fox Sake's own files against the list made at build time (catches careless tampering only).
+  checkIntegrity().then((r) => { if (!r.ok) openApp("#integrity"); }, () => {});
 }
+browser.runtime.onInstalled.addListener((details) => { noteSelfInstalled(details).catch(() => {}); });
 browser.runtime.onInstalled.addListener(schedule);
 browser.runtime.onStartup.addListener(schedule);
 browser.alarms.onAlarm.addListener((a) => {

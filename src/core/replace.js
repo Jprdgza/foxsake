@@ -29,3 +29,28 @@ export function checkReplacement({ installed, incoming, fromStore }) {
   // version is what the store serves for it; a file from anywhere else might not be.
   return { kind: "unknown-build", allowed: true, confirm: !fromStore };
 }
+
+/**
+ * Version of what declaredPermissions() lists. 2 (since 2.0.6) includes content-script match patterns
+ * as host access. Lists recorded by older versions lack those.
+ */
+export const PERMISSIONS_FORMAT = 2;
+
+/**
+ * Permissions in `next` that `before` doesn't have, both as declaredPermissions() lists. A permission
+ * that moves from optional to required is reported as "<name> (now required)": optional ones only
+ * apply after the user grants them, required ones apply at install.
+ */
+export function newPermissions(next, before) {
+  const had = new Set(before);
+  const out = [];
+  for (const p of next) {
+    if (had.has(p)) continue;
+    if (p.endsWith(" (optional)")) {
+      if (!had.has(p.slice(0, -" (optional)".length))) out.push(p); // required → optional isn't new
+      continue;
+    }
+    out.push(had.has(`${p} (optional)`) ? `${p} (now required)` : p);
+  }
+  return out;
+}
