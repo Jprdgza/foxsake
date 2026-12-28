@@ -36,14 +36,14 @@ function varint(n) {
   out.push(n);
   return new Uint8Array(out);
 }
-const field = (num, bytes) => concat(varint((num << 3) | 2), varint(bytes.length), bytes);
+export const field = (num, bytes) => concat(varint((num << 3) | 2), varint(bytes.length), bytes);
 
 /**
  * Builds a CRX3 signed the way Chrome signs it. `keys` is one key or a list (the first one is the
  * extension's own key, used for crx_id). `badSignature` replaces the signatures with junk, i.e. a
  * forged package that carries a real public key.
  */
-export function makeCrx3(zip, keys, { idOverride, badSignature } = {}) {
+export function makeCrx3(zip, keys, { idOverride, badSignature, extraHeader } = {}) {
   keys = [keys].flat();
   const idBytes = createHash("sha256").update(keys[0].der).digest().subarray(0, 16);
   const signedHeaderData = field(1, idOverride ?? new Uint8Array(idBytes));
@@ -52,7 +52,7 @@ export function makeCrx3(zip, keys, { idOverride, badSignature } = {}) {
     const sig = badSignature ? new Uint8Array(k.type === "rsa" ? 256 : 72).fill(7) : new Uint8Array(sign("sha256", data, k.privateKey));
     return field(k.type === "rsa" ? 2 : 3, concat(field(1, k.der), field(2, sig)));
   });
-  const header = concat(...proofs, field(10000, signedHeaderData));
+  const header = concat(...proofs, field(10000, signedHeaderData), extraHeader ?? new Uint8Array(0));
   return concat(MAGIC, u32(3), u32(header.length), header, zip);
 }
 

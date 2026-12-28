@@ -1,12 +1,12 @@
 {
   "name": "foxsake",
-  "version": "2.0.6",
+  "version": "2.0.7",
   "description": "Run Chrome Web Store extensions in Zen Browser and other Firefox-based browsers",
   "main": "src/core/convert.js",
   "scripts": {
     "build": "node scripts/build-assets.js",
     "pretest": "node scripts/build-assets.js",
-    "test": "node --test test/",
+    "test": "node --test test/*.test.js",
     "postinstall": "node scripts/build-assets.js",
     "fixtures": "node scripts/fetch-fixtures.js",
     "build:addon": "node scripts/build-addon.js"
@@ -23,10 +23,19 @@
     "foxsake": "bin/foxsake.js"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20.19"
   },
   "repository": {
     "type": "git",
     "url": "https://github.com/Jprdgza/foxsake.git"
+  },
+  "overrides": {
+    "parse5": "^8.1.1",
+    "parse5-htmlparser2-tree-adapter": "^8.0.2",
+    "parse5-parser-stream": "^8.1.1",
+    "css-what": "^8.1.0",
+    "multimatch": {
+      "minimatch": "^11.0.28"
+    }
   }
 }

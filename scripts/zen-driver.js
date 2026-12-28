@@ -8,6 +8,7 @@ import { createServer } from "node:http";
 import { createWriteStream, mkdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { allowed } from "./driver-guard.js";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const BIDI_PORT = Number(process.env.BIDI_PORT || 9222);
@@ -45,9 +46,7 @@ if (s.error) { console.error("session.new failed:", s.message); process.exit(1);
 await send("session.subscribe", { events: ["log.entryAdded", "browsingContext.load"] });
 
 createServer((req, res) => {
-  // Browsers attach Origin to cross-site requests and can't add custom headers without a CORS
-  // preflight (which this server never approves), so web pages can't drive the test browser.
-  if (req.headers.origin || req.headers["x-foxsake-driver"] !== "1" || req.method !== "POST") {
+  if (!allowed(req, HTTP_PORT)) {
     res.statusCode = 403;
     return res.end();
   }

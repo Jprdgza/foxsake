@@ -1,9 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { unwrapCrx, CrxError } from "../src/core/crx.js";
+import { unwrapCrx, CrxError, WEBSTORE_PUBLISHER_KEY_SHA256 } from "../src/core/crx.js";
 import { readZip, toText } from "../src/core/archive.js";
-import { makeZip, makeCrx2, makeCrx3, signingKey, idFromKey, realFixture } from "./helpers.js";
+import { makeZip, makeCrx2, makeCrx3, signingKey, idFromKey, realFixture, field } from "./helpers.js";
 import { REAL_FIXTURES } from "./fixtures/list.js";
 
 const zip = makeZip({ "manifest.json": '{"name":"t","version":"1","manifest_version":3}' });
@@ -100,3 +100,33 @@ for (const fx of REAL_FIXTURES) {
     assert.ok(readZip(r.zip).has("manifest.json"));
   });
 }
+
+const keyHash = (k) => createHash("sha256").update(k.der).digest("hex");
+
+test("store downloads need the Web Store's own signature; local files without it are labeled (FS-16)", async () => {
+  const { convert } = await import("../src/core/convert.js");
+  const id = idFromKey(key.der);
+  const both = makeCrx3(zip, [key, publisher]);
+  const publisherKeySha256 = keyHash(publisher);
+  const ok = await convert(both, { chromeId: id, publisherKeySha256 });
+  assert.equal(ok.meta.webstoreSigned, true);
+  assert.match(ok.report, /CRX3, signed by the Chrome Web Store/);
+  await assert.rejects(convert(makeCrx3(zip, key), { chromeId: id, publisherKeySha256 }), /isn't signed by the Chrome Web Store/);
+  await assert.rejects(convert(both, { chromeId: id }), /isn't signed by the Chrome Web Store/, "only the real key counts by default");
+  const local = await convert(makeCrx3(zip, key));
+  assert.equal(local.meta.webstoreSigned, false);
+  assert.match(local.report, /\*\*not\*\* signed by the Chrome Web Store/);
+  assert.equal(local.meta.chromeId, id, "still keeps its verified ID");
+});
+
+test("real store packages carry that signature (FS-16)", async (t) => {
+  assert.match(WEBSTORE_PUBLISHER_KEY_SHA256, /^[0-9a-f]{64}$/);
+  const real = REAL_FIXTURES.map((f) => realFixture(f.file)).filter(Boolean);
+  if (!real.length) return t.skip("run `npm run fixtures` first");
+  for (const bytes of real) assert.equal((await unwrapCrx(bytes)).webstoreSigned, true);
+});
+
+test("a repeated signed_header_data or crx_id is refused (FS-16)", async () => {
+  await assert.rejects(unwrapCrx(makeCrx3(zip, key, { extraHeader: field(10000, field(1, new Uint8Array(16))) })), /more than once/);
+  await assert.rejects(unwrapCrx(makeCrx3(zip, key, { extraHeader: field(10000, new Uint8Array(0)) })), /more than once/);
+});

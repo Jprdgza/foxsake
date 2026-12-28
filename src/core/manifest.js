@@ -1,6 +1,8 @@
 // Rewrites a Chrome manifest.json into one Firefox accepts. Every change is logged with a reason.
-import { findPath, resolveRelative, toText } from "./archive.js";
+import { findPath, resolveRelative, toText, MAX_READ } from "./archive.js";
 import { chooseGeckoId } from "./ids.js";
+import { expandWebAccessible } from "./war.js";
+import { sandboxPages, SANDBOX_MIN_VERSION } from "./sandbox.js";
 
 export const STRICT_MIN_VERSION = "128.0"; // first Firefox with MAIN-world content scripts
 
@@ -15,12 +17,23 @@ const KNOWN_DROPS = {
   current_locale: "Chrome-internal field.",
   storage: "Only holds `managed_schema` (admin-policy settings), which Firefox does not support.",
   side_panel: "Converted to Firefox's `sidebar_action` (see below).",
-  externally_connectable: "Firefox doesn't support website → extension messaging natively; Fox Sake adds a bridge instead.",
+  externally_connectable: "Firefox ignores it. Fox Sake enforces it instead: a bridge lets the listed websites message the extension, and other extensions are only let in if the manifest allows them.",
   import: "Depends on a Chrome 'shared module' extension. Firefox has no equivalent: this can't work.",
   export: "Chrome 'shared module' declaration; Firefox has no equivalent.",
   trial_tokens: "Chrome origin-trial tokens.",
   requirements: "Chrome hardware requirement hints (3D/plugins).",
 };
+
+/**
+ * Permissions Chrome ignores but Firefox grants. An extension can list them without Chrome ever showing or
+ * giving them; converted as they are, they would start working. (From MDN's compat data, see
+ * test/permissions.test.js, plus Firefox-internal ones.)
+ */
+export const FIREFOX_ONLY_PERMISSIONS = new Set([
+  "activityLog", "browserSettings", "captivePortal", "contextualIdentities", "devtools", "dns", "find", "geckoProfiler", "menus",
+  "menus.overrideContext", "mozillaAddons", "networkStatus", "normandyAddonStudy", "pkcs11", "tabHide", "telemetry", "theme",
+  "trialML", "urlbar", "webRequestFilterResponse", "webRequestFilterResponse.serviceWorkerScript",
+]);
 
 const clone = (o) => JSON.parse(JSON.stringify(o));
 
@@ -117,6 +130,33 @@ export function rewriteManifest(original, { files, chromeId, localId, support, k
     });
   }
 
+  // --- web_accessible_resources: exact files instead of patterns, so nothing Fox Sake adds is covered ---
+  expandWebAccessible(m, files, log);
+
+  // --- sandbox: from Firefox 154 the key itself, with the files' real names; before that, wrappers (sandbox.js) ---
+  let sandbox = null;
+  if (original.sandbox !== undefined) {
+    const { pages, missing } = sandboxPages(original, files);
+    for (const p of missing) warnings.push(`sandbox.pages lists "${p}", which isn't in the package.`);
+    sandbox = { pages, native: support.manifestKey("sandbox") === true };
+    if (sandbox.native) {
+      if (pages.length) {
+        if (JSON.stringify(pages) !== JSON.stringify(m.sandbox?.pages)) log("sandbox.pages", "changed", "Uses the files' exact names: Firefox is strict about upper and lower case.", original.sandbox.pages, pages);
+        m.sandbox = { ...m.sandbox, pages };
+        bss.gecko.strict_min_version = SANDBOX_MIN_VERSION;
+        log("browser_specific_settings.gecko.strict_min_version", "set", "Older versions ignore `sandbox` and would run those pages with all of the extension's permissions.", STRICT_MIN_VERSION, SANDBOX_MIN_VERSION);
+      } else delete m.sandbox;
+    } else {
+      delete m.sandbox;
+      log("sandbox", pages.length ? "converted" : "removed", `Firefox ${support.target} doesn't support it (154 and later do). ` +
+        (pages.length ? "Each listed page is shown by a small wrapper page in a sandboxed frame, so it still can't use the extension's APIs or data." : "None of its pages are in the package."), original.sandbox);
+      if (m.content_security_policy && typeof m.content_security_policy === "object" && "sandbox" in m.content_security_policy) {
+        delete m.content_security_policy.sandbox;
+        if (!Object.keys(m.content_security_policy).length) delete m.content_security_policy;
+      }
+    }
+  }
+
   // --- Unsupported sub-keys inside object/array-valued keys (BCD-driven) ---
   for (const key of ["content_scripts", "action", "browser_action", "commands", "chrome_url_overrides", "options_ui", "sandbox"]) {
     const val = m[key];
@@ -143,11 +183,22 @@ export function rewriteManifest(original, { files, chromeId, localId, support, k
   }
 
   // --- Permissions: drop what Firefox rejects (BCD), log each ---
+  const isMv3 = m.manifest_version === 3;
+  const permissionsAdded = [];
+  const permissionsDropped = [];
   for (const listKey of ["permissions", "optional_permissions"]) {
     if (!Array.isArray(m[listKey])) continue;
     const kept = [];
     for (const perm of m[listKey]) {
       const isHost = typeof perm === "string" && (perm.includes("://") || perm === "<all_urls>" || perm.includes("*"));
+      const inert = isHost ? isMv3 && "In Manifest V3, Chrome only reads websites from host_permissions and optional_host_permissions"
+        : perm === "webRequestBlocking" ? isMv3 && "In Manifest V3, Chrome ignores webRequestBlocking"
+          : FIREFOX_ONLY_PERMISSIONS.has(perm) && "Chrome doesn't know this permission and ignores it";
+      if (inert) {
+        permissionsDropped.push(perm);
+        log(`${listKey}: ${perm}`, "removed", `${inert}. Firefox would grant it, so the extension could do more here than in Chrome.`, perm);
+        continue;
+      }
       if (isHost || support.permission(perm) === true) {
         kept.push(perm);
       } else {
@@ -160,11 +211,17 @@ export function rewriteManifest(original, { files, chromeId, localId, support, k
   }
 
   // --- Chrome MV3 grants blocking auth listeners via webRequestAuthProvider; Firefox also wants
-  //     webRequestBlocking for a "blocking" listener (found via LastPass) ---
-  if (Array.isArray(m.permissions) && m.permissions.includes("webRequestAuthProvider") && !m.permissions.includes("webRequestBlocking")) {
+  //     webRequestBlocking for a "blocking" listener (found via LastPass). The web-request-guard shim
+  //     refuses "blocking" on every other event ---
+  if (isMv3 && m.permissions?.includes("webRequestAuthProvider")) {
     m.permissions.push("webRequestBlocking");
-    log("permissions: webRequestBlocking", "added", "Firefox requires it for blocking webRequest listeners, which Chrome allows here via webRequestAuthProvider.", undefined, "webRequestBlocking");
+    permissionsAdded.push("webRequestBlocking");
+    log("permissions: webRequestBlocking", "added", "PERMISSION ADDED: the extension may answer login prompts in Chrome (webRequestAuthProvider), and Firefox only allows that together with webRequestBlocking. " +
+      "Fox Sake's shim refuses blocking listeners for anything but login prompts.", undefined, "webRequestBlocking");
+    warnings.push("Permission added: webRequestBlocking. Firefox needs it to let the extension answer login prompts, as it may in Chrome. Fox Sake's shim refuses it for everything else.");
   }
+  const dropped = permissionsDropped.filter((p) => !permissionsAdded.includes(p));
+  if (dropped.length) warnings.push(`Permissions left out: ${[...new Set(dropped)].join(", ")}. Chrome ignores them in this extension, but Firefox would have granted them.`);
 
   // --- Top-level keys Firefox doesn't support ---
   for (const key of Object.keys(m)) {
@@ -182,7 +239,7 @@ export function rewriteManifest(original, { files, chromeId, localId, support, k
     }
   }
 
-  return { manifest: m, changes, background, warnings, geckoId, idBase: base, newId };
+  return { manifest: m, changes, background, sandbox, permissionsAdded, permissionsDropped: [...new Set(dropped)], warnings, geckoId, idBase: base, newId };
 }
 
 const PERMISSION_NOTES = {
@@ -193,27 +250,55 @@ const PERMISSION_NOTES = {
   identity: "",
 };
 
+/**
+ * The text between the parentheses of each importScripts(…) call, or null for one that's too long. Looks
+ * for every ")" once and reads at most MAX_READ characters per call, so a hostile file can't make it slow.
+ */
+export function* importScriptsArgs(text) {
+  const NAME = "importScripts";
+  let close = -1;
+  let tooLong = false;
+  for (let at = text.indexOf(NAME); at !== -1; at = text.indexOf(NAME, at)) {
+    const start = at;
+    at += NAME.length;
+    if (start > 0 && /[\w$]/.test(text[start - 1])) continue;
+    const open = /^\s*\(/.exec(text.slice(at, at + 200));
+    if (!open) continue;
+    at += open[0].length;
+    if (close < at) close = text.indexOf(")", at);
+    if (close === -1 || close - at > MAX_READ) {
+      if (!tooLong) yield null;
+      tooLong = true;
+      if (close === -1) return;
+      continue;
+    }
+    yield text.slice(at, close);
+    at = close + 1;
+  }
+}
+
 /** Follows static importScripts("a.js", 'b.js') calls (recursively) in a classic service worker. */
 function collectImportScripts(files, entry, warnings) {
   const scripts = [];
   const dynamic = [];
+  const addDynamic = (what) => { if (dynamic.length < 20 && !dynamic.includes(what)) dynamic.push(what); };
   const seen = new Set([entry]);
   const visit = (file) => {
     const bytes = files.get(file);
     if (!bytes) return;
     const text = toText(bytes);
-    const callRe = /\bimportScripts\s*\(([^)]*)\)/g;
-    for (let m; (m = callRe.exec(text)); ) {
-      const args = m[1].trim();
+    for (const raw of importScriptsArgs(text)) {
+      if (raw === null) { addDynamic(`${file}: an importScripts(…) call longer than ${MAX_READ} characters`); continue; }
+      const args = raw.trim();
       const literals = [...args.matchAll(/(["'`])([^"'`]+?)\1/g)].map((x) => x[2]);
       const isStatic = literals.length && args.replace(/(["'`])[^"'`]*?\1/g, "").replace(/[\s,]/g, "") === "";
       if (!isStatic) {
-        if (args) dynamic.push(`${file}: importScripts(${args.slice(0, 80)})`);
+        if (args) addDynamic(`${file}: importScripts(${args.slice(0, 80)})`);
         continue;
       }
       for (const lit of literals) {
         if (/^(https?:)?\/\//.test(lit)) {
-          dynamic.push(`${file}: remote script ${lit} (not allowed in Firefox MV3)`);
+          addDynamic(`${file}: remote script ${lit} (not allowed in Firefox MV3)`);
           continue;
         }
         // Per the worker spec, importScripts URLs resolve against the service worker's own URL.

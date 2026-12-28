@@ -2,44 +2,46 @@
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, openSync, closeSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { spawn } from "node:child_process";
-import { fileURLToPath } from "node:url";
 import { readZip } from "../core/archive.js";
 import { mdText, mdCode } from "../core/report.js";
+import { startWebExt } from "./web-ext.js";
 
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
-const WEB_EXT = join(ROOT, "node_modules", ".bin", "web-ext");
 const LINT_TIMEOUT_MS = Number(process.env.FOXSAKE_LINT_TIMEOUT_MS || 180_000);
 
 /** Extracts the xpi (paths already sanitized by readZip) to a temp dir and lints it. */
 export async function lintXpi(xpiBytes) {
-  const dir = mkdtempSync(join(tmpdir(), "foxsake-lint-"));
+  const tmp = mkdtempSync(join(tmpdir(), "foxsake-lint-"));
+  const dir = join(tmp, "package");
   try {
+    mkdirSync(dir);
     for (const [p, data] of readZip(xpiBytes)) {
       const full = join(dir, p);
       mkdirSync(dirname(full), { recursive: true });
       writeFileSync(full, data);
     }
     // web-ext exits before a pipe drains (output cut at 64 KB), so write straight to a file.
-    const outFile = join(dir, "..", `${dir.split("/").pop()}.json`);
+    const outFile = join(tmp, "lint.json");
     const fd = openSync(outFile, "w");
-    const timedOut = await new Promise((resolve) => {
-      const child = spawn(WEB_EXT, ["lint", "--source-dir", dir, "--output", "json", "--self-hosted", "--no-input"], { stdio: ["ignore", fd, "ignore"] });
+    let timedOut = false;
+    try {
+      const { child, done } = startWebExt("lint", {
+        paths: { "--source-dir": dir }, args: ["--output", "json", "--self-hosted", "--no-input"], stdio: ["ignore", fd, "ignore"],
+      });
       // Huge minified bundles can make the linter crawl; never let it hang a conversion.
-      const timer = setTimeout(() => { child.kill("SIGKILL"); resolve(true); }, LINT_TIMEOUT_MS);
-      child.on("exit", () => { clearTimeout(timer); resolve(false); });
-      child.on("error", () => { clearTimeout(timer); resolve(false); });
-    });
-    closeSync(fd);
+      const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, LINT_TIMEOUT_MS);
+      await done;
+      clearTimeout(timer);
+    } finally {
+      closeSync(fd);
+    }
     if (timedOut) throw new Error(`web-ext lint took longer than ${LINT_TIMEOUT_MS / 60000} minutes and was stopped`);
     const stdout = readFileSync(outFile, "utf8");
-    rmSync(outFile, { force: true });
     const json = JSON.parse(stdout.slice(stdout.indexOf("{")));
     return { errors: json.errors ?? [], warnings: json.warnings ?? [], notices: json.notices ?? [], summary: json.summary };
   } catch (e) {
     return { failed: String(e.message || e), errors: [], warnings: [], notices: [] };
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(tmp, { recursive: true, force: true });
   }
 }
 

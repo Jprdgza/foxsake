@@ -1,7 +1,7 @@
 // Decides which compatibility shims an extension needs (based on the scan + manifest),
 // injects them, and rewrites hardcoded chrome-extension:// URLs. Only what's needed is added.
 import { shims as SHIM_SOURCES, psl } from "./generated/assets.js";
-import { findPath, toBytes, toText } from "./archive.js";
+import { findPath, toBytes, toText, findTag } from "./archive.js";
 
 const DIR = "foxsake";
 const BG_SHIM = `${DIR}/background-shim.js`;
@@ -11,6 +11,8 @@ const PAGE_SHIM = `${DIR}/page-shim.js`;
 /** Every shim Fox Sake knows: which contexts it goes in, and why. */
 const PIECES = {
   "foxsake-check": { file: "piece-foxsake-check.js", contexts: ["background"], why: "Answers Fox Sake's check with this build's private random value, so Fox Sake notices if the add-on is swapped for a file built somewhere else (always added)." },
+  "external-guard": { file: "piece-external-guard.js", contexts: ["background", "page"], why: "Only lets other extensions message or connect to this one if its manifest allows them (externally_connectable.ids), as Chrome does. Firefox would let every add-on in." },
+  "web-request-guard": { file: "piece-web-request-guard.js", contexts: ["background", "page"], why: "Refuses \"blocking\" webRequest listeners except for login prompts, as Chrome does. Firefox's permission for those would allow blocking and changing every request." },
   "id-remap": { file: "piece-id-remap.js", contexts: ["background", "page", "content"], why: "Messages addressed to the old Chrome ID are redirected to the extension's new Firefox ID." },
   "manifest-extras": { file: "piece-manifest-extras.js", contexts: ["background", "page", "content"], why: "chrome.runtime.getManifest() still returns the fields Fox Sake removed (e.g. update_url), so 'is this the store build?' checks keep passing." },
   "sw-globals": { file: "piece-sw-globals.js", contexts: ["background"], why: "Provides service-worker globals (self.registration, clients, skipWaiting, importScripts, install/activate events) in Firefox's background page." },
@@ -33,7 +35,7 @@ function assemble(pieceIds, context, config) {
   return `// Fox Sake compatibility shim (${context}). Generated; loaded before the extension's own code.
 (() => {
 "use strict";
-const FOXSAKE = ${JSON.stringify({ ...config, nonce: context === "background" ? config.nonce : undefined, context })};
+const FOXSAKE = ${JSON.stringify({ ...config, nonce: context === "background" ? config.nonce : undefined, externalIds: context === "content" ? undefined : config.externalIds, context })};
 ${SHIM_SOURCES["_prelude.js"]}
 ${body}
 })();
@@ -86,14 +88,31 @@ export function tooBroadForExternal(pattern) {
   return false;
 }
 
+/**
+ * Which other extensions externally_connectable lets in. `ids` holds Chrome IDs. A listed one is only
+ * accepted under the exact Firefox ID Fox Sake recorded for it: anyone can name an add-on
+ * <chromeId>-…@foxsake, so the shape of an ID proves nothing.
+ */
+function allowedExtensions(ec, recordedIds) {
+  const listed = (Array.isArray(ec?.ids) ? ec.ids : []).filter((id) => typeof id === "string");
+  if (listed.includes("*")) return { all: true, listed, allowed: [], unknown: [] };
+  const recorded = (id) => (Object.hasOwn(recordedIds, id) && typeof recordedIds[id] === "string" ? recordedIds[id] : null);
+  return {
+    all: false, listed,
+    allowed: listed.filter(recorded).map((id) => [id, recorded(id)]),
+    unknown: listed.filter((id) => !recorded(id)),
+  };
+}
+
 const matchesDocs = (patterns = []) =>
   patterns.some((p) => p === "<all_urls>" || /^(\*|https):\/\/(\*|\*\.google\.com|docs\.google\.com)\//.test(p));
 
 /**
- * Plans and applies shims. Mutates `files` and `manifest`.
+ * Plans and applies shims. Mutates `files` and `manifest`. `recordedIds` maps Chrome IDs to the Firefox IDs
+ * Fox Sake itself gave (or recorded for) those extensions. `sandboxed` lists pages that must never get a shim.
  * @returns {{applied: Array<{id:string, why:string, where:string[]}>, notes: string[], urlRewrites: Array}}
  */
-export function applyShims({ files, manifest, original, findings, background, chromeId, geckoId, nonce }) {
+export function applyShims({ files, manifest, original, findings, background, chromeId, nonce, recordedIds = {}, sandboxed = [] }) {
   const has = (id) => findings.has(id);
   const origPerms = [...(original.permissions ?? []), ...(original.optional_permissions ?? [])];
   const applied = [];
@@ -103,6 +122,21 @@ export function applyShims({ files, manifest, original, findings, background, ch
 
   // Always first, so its check message is filtered before any other piece or the extension's code sees it.
   need("foxsake-check", "every converted add-on (Fox Sake's replacement check)");
+  // Chrome's rule for other extensions: no externally_connectable key, all may connect; with the key, only
+  // the ones in `ids` ("*" = all; missing or empty = none).
+  const ec = original.externally_connectable;
+  const external = "externally_connectable" in original ? allowedExtensions(ec, recordedIds) : null;
+  if (external && !external.all) {
+    need("external-guard", "externally_connectable is in the manifest");
+    notes.push("Other extensions: " + (external.listed.length
+      ? "the manifest only lets the extensions it lists message this one, by Chrome ID."
+      : "the manifest lets no other extension message this one, so Fox Sake blocks them all, as Chrome does."));
+    if (external.allowed.length) notes.push(`Allowed, because Fox Sake converted them: ${external.allowed.map(([id]) => id).join(", ")}.`);
+    if (external.unknown.length) notes.push(`Blocked: ${external.unknown.join(", ")}. Fox Sake has no record of converting them, and an add-on's ID alone doesn't prove which extension it is. If you use one of them, convert it with Fox Sake first and then convert this extension again.`);
+  } else if (external) {
+    notes.push("Other extensions: the manifest lets every extension message this one (externally_connectable.ids has \"*\"), in Chrome too.");
+  }
+  if (manifest.manifest_version === 3 && manifest.permissions?.includes("webRequestBlocking")) need("web-request-guard", "webRequestBlocking was added for webRequestAuthProvider");
   if (has("hardcodedId") && chromeId) need("id-remap", "its own Chrome ID appears in the code");
   const extras = {};
   for (const k of ["update_url", "key", "minimum_chrome_version"]) if (original[k] !== undefined) extras[k] = original[k];
@@ -116,13 +150,11 @@ export function applyShims({ files, manifest, original, findings, background, ch
   if (has("portLastError")) need("portLastError", "reads runtime.lastError in onDisconnect handlers");
   if (has("storageManaged") || original.storage?.managed_schema) need("storageManaged", "reads chrome.storage.managed (admin policy settings)");
   if (has("declarativeContent") || origPerms.includes("declarativeContent")) need("declarativeContent", "uses chrome.declarativeContent");
-  const ec = original.externally_connectable;
-  const ecDeclared = (ec?.matches ?? []).filter((p) => typeof p === "string");
+  const ecDeclared = (Array.isArray(ec?.matches) ? ec.matches : []).filter((p) => typeof p === "string");
   const ecMatches = ecDeclared.filter((p) => !tooBroadForExternal(p));
   const ecDropped = ecDeclared.filter((p) => tooBroadForExternal(p));
   if (ecDropped.length) notes.push(`Ignored externally_connectable.matches ${ecDropped.join(", ")}: Chrome doesn't allow patterns that cover all sites or a whole domain suffix, so these never worked there either.`);
   if (ecMatches.length) need("external", "manifest allows websites to message it (externally_connectable)");
-  if (ec?.ids?.length) notes.push("externally_connectable.ids (messages from other extensions) works natively in Firefox, but other extensions must use this add-on's new Firefox ID (" + (geckoId ?? "?") + "; the full ID is shown in about:debugging).");
 
   if (pieces.includes("offscreen") && !background) notes.push("Uses chrome.offscreen but has no background script; the offscreen shim only works from the background.");
 
@@ -130,6 +162,7 @@ export function applyShims({ files, manifest, original, findings, background, ch
     chromeId,
     nonce: nonce ?? null,
     externalMatches: ecMatches,
+    externalIds: external && !external.all ? external.allowed.map(([, geckoId]) => geckoId) : undefined,
     manifestExtras: extras,
     swEntry: background?.entry ?? null,
     importedScripts: background?.importedScripts ?? [],
@@ -161,11 +194,11 @@ export function applyShims({ files, manifest, original, findings, background, ch
   // --- extension pages (popup, options, sidebar, offscreen, …) ---
   const pageShim = assemble(pieces, "page", config);
   const bgPage = manifest.background?.page ? findPath(files, manifest.background.page) : null;
-  const sandboxed = new Set((manifest.sandbox?.pages ?? []).map((p) => findPath(files, p)).filter(Boolean));
+  const noShims = new Set(sandboxed); // pages Chrome runs without extension APIs, whatever Firefox does
   if (pageShim) {
     files.set(PAGE_SHIM, toBytes(pageShim));
     for (const path of files.keys()) {
-      if (!/\.html?$/i.test(path) || path.startsWith(`${DIR}/`) || path === bgPage || sandboxed.has(path)) continue;
+      if (!/\.html?$/i.test(path) || path.startsWith(`${DIR}/`) || path === bgPage || noShims.has(path)) continue;
       injectScriptTag(files, path, PAGE_SHIM);
     }
   }
@@ -210,8 +243,10 @@ function injectScriptTag(files, htmlPath, scriptPath) {
   let html = toText(files.get(p));
   if (html.includes(scriptPath)) return;
   const tag = `<script src="/${scriptPath}"></script>`;
-  if (/<head[^>]*>/i.test(html)) html = html.replace(/<head[^>]*>/i, (m) => `${m}${tag}`);
-  else if (/<html[^>]*>/i.test(html)) html = html.replace(/<html[^>]*>/i, (m) => `${m}<head>${tag}</head>`);
+  const head = findTag(html, "head");
+  const root = head ? null : findTag(html, "html");
+  if (head) html = html.slice(0, head.end) + tag + html.slice(head.end);
+  else if (root) html = `${html.slice(0, root.end)}<head>${tag}</head>${html.slice(root.end)}`;
   else html = tag + html;
   files.set(p, toBytes(html));
 }

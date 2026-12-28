@@ -32,7 +32,11 @@ export function classifyFindings(findings, shimResult, background) {
       case "sidePanel": status = applied.has("sidePanel") ? "shimmed" : "unsupported"; note = "Opens in Zen's sidebar instead of Chrome's side panel."; break;
       case "getAuthToken": status = "unsupported"; note = "Any feature that signs in through the Chrome browser's Google account won't work. Website-based login (in a tab) is unaffected."; break;
       case "getProfileUserInfo": status = "shimmed"; break;
-      case "externalMessaging": status = applied.has("external") ? "shimmed" : "info"; if (!applied.has("external")) note = "No websites are allowed to message this extension, so only extension-to-extension messaging is involved; Firefox supports that natively."; break;
+      case "externalMessaging": 
+        status = applied.has("external") || applied.has("external-guard") ? "shimmed" : "info";
+        if (!applied.has("external")) note = "No websites are allowed to message this extension, only other extensions.";
+        if (!applied.has("external-guard")) note += `${note ? " " : ""}Its manifest lets every other extension message it, in Chrome too.`;
+        break;
       case "chromeExtensionUrl": status = "rewritten"; break;
       case "userAgent": status = "info"; note = "Not patched. If the extension shows 'Chrome only' messages or misbehaves, this is a suspect."; break;
       case "tts": case "declarativeContent": case "hardcodedId": status = applied.has(f.id === "hardcodedId" ? "id-remap" : f.id) ? "shimmed" : "unsupported"; break;
@@ -77,7 +81,13 @@ export const mdFence = (text, lang = "") => {
   const fence = "`".repeat(Math.max(3, longestRun(text, "`") + 1));
   return `${fence}${lang}\n${text}\n${fence}`;
 };
-const short = (v) => (v === undefined ? "" : mdCode(JSON.stringify(v).slice(0, 160)));
+/** A shortened value. Private parts are hidden first: cutting first could leave half an ID nothing recognizes. */
+const short = (v, geckoId) => (v === undefined ? "" : mdCode(redactText(JSON.stringify(v), geckoId).slice(0, 160)));
+/** Where the package came from: a web address as it is, for anything on disk only the file or folder name. */
+export const sourceName = (source) => {
+  const s = String(source ?? "");
+  return /^https?:\/\//i.test(s) ? s : s.split(/[\\/]+/).filter(Boolean).at(-1) ?? "";
+};
 
 export function renderFindings(classified) {
   if (!classified.length) return "No Chrome-only code found. 🎉\n";
@@ -101,7 +111,7 @@ export function renderReport(r) {
   const experiments = r.classified.filter((f) => f.status === "experiment");
   let md = `# ${mdText(meta.name)} ${mdText(meta.version)}: Fox Sake conversion report\n\n`;
   md += `| | |\n|---|---|\n`;
-  md += `| Source | ${meta.source ? mdCode(meta.source) : "local file"} (${mdText(meta.format.toUpperCase())}) |\n`;
+  md += `| Source | ${meta.source ? mdCode(sourceName(meta.source)) : "local file"} (${mdText(meta.format.toUpperCase())}${meta.webstoreSigned ? ", signed by the Chrome Web Store" : meta.format === "crx3" ? ", **not** signed by the Chrome Web Store" : ""}) |\n`;
   md += `| Chrome ID | \`${meta.chromeId ?? "unknown"}\` |\n| Firefox ID | \`${redactId(meta.geckoId)}\` (the random part is private) |\n`;
   md += `| Manifest version | ${mdText(r.original.manifest_version)} |\n`;
   md += `| Compat data | @mdn/browser-compat-data ${r.support.bcdVersion}, checked against Firefox ${r.support.target} |\n`;
@@ -125,7 +135,7 @@ export function renderReport(r) {
   md += "\n";
 
   md += `## Manifest changes\n\n| Key | Change | Before | After | Why |\n|---|---|---|---|---|\n`;
-  for (const c of r.changes) md += `| ${mdCode(c.path)} | ${c.action} | ${short(c.before)} | ${short(c.after)} | ${esc(c.reason)} |\n`;
+  for (const c of r.changes) md += `| ${mdCode(c.path)} | ${c.action} | ${short(c.before, meta.geckoId)} | ${short(c.after, meta.geckoId)} | ${esc(c.reason)} |\n`;
   md += `\n<details><summary>Full manifest: before and after</summary>\n\n**Before (Chrome):**\n\n${mdFence(JSON.stringify(r.original, null, 2), "json")}\n\n` +
     `**After (Firefox):**\n\n${mdFence(JSON.stringify(r.manifest, null, 2), "json")}\n</details>\n\n`;
 

@@ -8,27 +8,33 @@ import { applyShims } from "./shims.js";
 import { createSupport, DEFAULT_TARGET } from "./support.js";
 import { classifyFindings, renderReport } from "./report.js";
 import { PERMISSIONS_FORMAT } from "./replace.js";
+import { randomPart } from "./ids.js";
+import { wrapSandboxPages, UnsandboxedError } from "./sandbox.js";
+import { assertNothingPrivateAccessible } from "./war.js";
 
-export const FOXSAKE_VERSION = "2.0.6";
+export const FOXSAKE_VERSION = "2.0.7";
 
 /**
  * Opens a package and returns {files, manifest, chromeId, localId, format, packageSha256} without changing anything.
  *
  * The Chrome ID decides which installed add-on (and whose saved data) a conversion replaces, so it
  * only comes from a verified signature. `givenId` is the ID the user asked the Web Store for: the
- * download must be signed with that extension's key. Unsigned local packages have no Chrome ID; they
+ * download must be signed with that extension's key and with the Web Store's own. Unsigned local packages have no Chrome ID; they
  * get `localId`, derived from their bytes, so one local file can't take over another's ID.
  * `manifest.key` is ignored: it's a public key anyone can copy.
  * `packageSha256` fingerprints the extension's own files (the ZIP inside a CRX), so two downloads of
  * the same release match even if Google re-signs it.
  */
-export async function openPackage(bytes, { chromeId: givenId } = {}) {
+export async function openPackage(bytes, { chromeId: givenId, publisherKeySha256 } = {}) {
   if (!(bytes instanceof Uint8Array)) bytes = new Uint8Array(bytes);
-  const crx = await unwrapCrx(bytes);
+  const crx = await unwrapCrx(bytes, { publisherKeySha256 });
   if (givenId && crx.chromeId !== givenId) {
     throw new Error(crx.chromeId
       ? `The download is signed as extension ${crx.chromeId}, not ${givenId} as requested. Not converting it.`
       : `The download for ${givenId} isn't signed by that extension. Not converting it.`);
+  }
+  if (givenId && !crx.webstoreSigned) {
+    throw new Error(`The download for ${givenId} isn't signed by the Chrome Web Store, so it may not come from there. Not converting it.`);
   }
   let files = readZip(crx.zip);
 
@@ -50,7 +56,7 @@ export async function openPackage(bytes, { chromeId: givenId } = {}) {
 
   const chromeId = crx.chromeId;
   const localId = chromeId ? null : `local-${(await sha256Hex(bytes)).slice(0, 16)}`;
-  return { files, manifest, chromeId, localId, format: crx.format, packageSha256: await sha256Hex(crx.zip) };
+  return { files, manifest, chromeId, localId, format: crx.format, webstoreSigned: crx.webstoreSigned, packageSha256: await sha256Hex(crx.zip) };
 }
 
 function randomHex(n) {
@@ -77,15 +83,18 @@ export async function scanPackage(bytes, opts = {}) {
 /**
  * Full conversion.
  * @param {Uint8Array} bytes CRX or ZIP
- * @param {{chromeId?: string, targetVersion?: string, source?: string, knownIds?: Object<string, string>, nonce?: string}} opts
+ * @param {{chromeId?: string, targetVersion?: string, source?: string, knownIds?: Object<string, string>, recordedIds?: Object<string, string>, allowUnsandboxed?: boolean, nonce?: string}} opts
  *   `knownIds` maps an ID base (Chrome ID or local-<hash>) to the Firefox ID already in use for it, so
  *   updates keep the same ID. Without an entry, the conversion gets a new random ID (meta.newId).
+ *   `recordedIds` has the same shape, but only IDs Fox Sake recorded itself (never adopted ones). Other
+ *   converted extensions are recognized by it (see allowedExtensions() in shims.js).
+ *   `allowUnsandboxed`: convert even if a page Chrome isolates would get full access (else UnsandboxedError).
  *   `nonce` is the build's private random value (see shims.js "foxsake-check"); a new one if not given.
  * @returns {{xpi: Uint8Array, manifest: object, meta: object, report: string, classified: Array, nonce: string}}
  */
 export async function convert(bytes, opts = {}) {
   const support = createSupport(opts.targetVersion ?? DEFAULT_TARGET);
-  const { files, manifest: original, chromeId, localId, format, packageSha256 } = await openPackage(bytes, opts);
+  const { files, manifest: original, chromeId, localId, format, webstoreSigned, packageSha256 } = await openPackage(bytes, opts);
   const name = displayName(original, files);
   const shortName = original.short_name ? displayName({ ...original, name: original.short_name }, files) : null;
   const removedFiles = [];
@@ -100,14 +109,27 @@ export async function convert(bytes, opts = {}) {
   const slug = slugify(shortName && !shortName.startsWith("__MSG_") && shortName.length < name.length ? shortName : name);
   const rewritten = rewriteManifest(original, { files, chromeId, localId, support, knownIds: opts.knownIds });
   const manifest = rewritten.manifest;
+  // Pages that must run without extension access (sandbox.js). Never give them any of the shims below.
+  const sandboxed = [...(rewritten.sandbox?.pages ?? [])];
+  let exposed = [];
+  if (sandboxed.length && !rewritten.sandbox.native) {
+    const r = wrapSandboxPages(files, sandboxed, original);
+    exposed = r.exposed;
+    sandboxed.push(...r.wrapped.map((w) => w.inner));
+    if (r.wrapped.length) rewritten.warnings.push(`Shown in a sandboxed frame because Firefox ${support.target} has no sandbox pages: ${r.wrapped.map((w) => w.path).join(", ")}. ` +
+      "They can't use forms, pop-ups or alerts there, and messages from them arrive with the extension's own origin instead of \"null\".");
+    if (exposed.length && !opts.allowUnsandboxed) throw new UnsandboxedError(exposed, support.target);
+    if (exposed.length) rewritten.warnings.push(`NOT ISOLATED: ${exposed.join(", ")}. In Chrome these pages have no access to the extension; here they run with all of its permissions and data. You agreed to this when converting.`);
+  }
   // A new random value for every build. The background shim gives it to Fox Sake when asked, so Fox
   // Sake can tell this build from a same-version file built elsewhere. Kept out of meta and the report.
   const nonce = opts.nonce ?? randomHex(16);
-  const shimResult = applyShims({ files, manifest, original, findings, background: rewritten.background, chromeId, geckoId: rewritten.geckoId, nonce });
+  const shimResult = applyShims({ files, manifest, original, findings, background: rewritten.background, chromeId, nonce, recordedIds: opts.recordedIds, sandboxed });
 
   const missing = checkReferencedFiles(manifest, files);
   files.set("manifest.json", toBytes(JSON.stringify(manifest, null, 2)));
   files.set(SOURCE_FILE, toBytes(JSON.stringify({ packageSha256, chromeId, version: manifest.version, nonce }, null, 2)));
+  assertNothingPrivateAccessible(manifest, files, [rewritten.geckoId, randomPart(rewritten.geckoId), nonce]);
   const xpi = writeZip(files);
 
   const classified = classifyFindings(findings, shimResult, rewritten.background);
@@ -121,10 +143,14 @@ export async function convert(bytes, opts = {}) {
     newId: rewritten.newId,
     permissions: declaredPermissions(manifest),
     permissionsFormat: PERMISSIONS_FORMAT,
+    permissionsAdded: rewritten.permissionsAdded,
+    permissionsDropped: rewritten.permissionsDropped,
     format,
+    webstoreSigned,
     packageSha256,
     source: opts.source ?? null,
     shims: shimResult.applied.map((s) => s.id),
+    unsandboxed: exposed,
     unsupported: classified.filter((f) => f.status === "unsupported").map((f) => f.title),
     convertedAt: new Date().toISOString(),
     foxsakeVersion: FOXSAKE_VERSION,

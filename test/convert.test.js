@@ -49,7 +49,7 @@ test("side_panel → sidebar_action; use_dynamic_url and unsupported permissions
     permissions: ["storage", "sidePanel", "offscreen", "tabs", "gcm"],
     web_accessible_resources: [{ resources: ["a.png"], matches: ["<all_urls>"], use_dynamic_url: true }],
     externally_connectable: { matches: ["https://example.com/*"] },
-  }, { files: new Map(), chromeId: ID, support });
+  }, { files: filesOf({ "a.png": "" }), chromeId: ID, support });
   assert.equal(manifest.sidebar_action.default_panel, "panel.html");
   assert.equal(manifest.sidebar_action.open_at_install, false);
   assert.equal(manifest.side_panel, undefined);
@@ -132,5 +132,8 @@ test("webRequestAuthProvider also gets webRequestBlocking; managed storage gets 
     "sw.js": "chrome.storage.managed.get(null);",
   }), { targetVersion: "160.0" });
   assert.ok(r.manifest.permissions.includes("webRequestBlocking"));
+  assert.ok(r.meta.shims.includes("web-request-guard"), "only usable for login prompts (test/permissions.test.js)");
+  assert.deepEqual(r.meta.permissionsAdded, ["webRequestBlocking"]);
+  assert.match(r.report, /PERMISSION ADDED/);
   assert.ok(r.meta.shims.includes("storageManaged"));
 });

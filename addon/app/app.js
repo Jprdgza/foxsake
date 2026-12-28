@@ -61,15 +61,16 @@ function startJob(title) {
   $("install-hint").hidden = true;
   $("install-older").hidden = true;
   $("id-conflict").hidden = true;
+  $("unsandboxed").hidden = true;
   setStatus("Starting…");
   setProgress(0, 0);
   $("job").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
-async function run(title, getPackage, { adoptId = null } = {}) {
+async function run(title, getPackage, { adoptId = null, allowUnsandboxed = false } = {}) {
   if (busy) return;
   busy = true;
-  lastRun = { title, getPackage };
+  lastRun = { title, getPackage, adoptId };
   startJob(title);
   try {
     const pkg = await getPackage();
@@ -77,18 +78,39 @@ async function run(title, getPackage, { adoptId = null } = {}) {
     setProgress(0, 0);
     // Updates reuse the extension's existing Firefox ID if Fox Sake recorded it; new extensions get a
     // random one. `adoptId` is an unrecorded add-on's ID the user chose to take over (asked twice).
-    const knownIds = await idsForConversion();
+    const recordedIds = await idsForConversion();
+    const knownIds = { ...recordedIds };
     if (adoptId) knownIds[idBase(adoptId)] = adoptId;
-    const result = await convertInWorker({ ...pkg, targetVersion: geckoVersion, knownIds });
+    const result = await convertInWorker({ ...pkg, targetVersion: geckoVersion, knownIds, recordedIds, allowUnsandboxed });
     await showResult(result, { fromStore: !!pkg.chromeId });
   } catch (e) {
     setProgress(false);
-    $("job-title").textContent = e instanceof NeedsAccess ? "One more step" : "Couldn't convert";
-    setStatus(friendlyError(e), e instanceof NeedsAccess ? "" : "error");
+    $("job-title").textContent = e instanceof NeedsAccess ? "One more step" : e instanceof Cancelled ? "Cancelled" : "Couldn't convert";
+    setStatus(friendlyError(e), e instanceof NeedsAccess || e instanceof Cancelled ? "" : "error");
+    if (e.code === "unsandboxed") offerUnsandboxed();
   } finally {
     busy = false;
   }
 }
+
+// A page Chrome keeps isolated can't be isolated here: only converted after the user confirms twice.
+let unsandboxedStep = 0;
+function offerUnsandboxed() {
+  unsandboxedStep = 0;
+  $("unsandboxed-text").textContent = "Those pages handle content the extension itself doesn't trust. Without isolation, that content " +
+    "could use everything the extension can: its permissions, its saved data, your logins in it.";
+  $("convert-unsandboxed").textContent = "Convert without isolation…";
+  $("unsandboxed").hidden = false;
+}
+
+$("convert-unsandboxed").addEventListener("click", () => {
+  if (!lastRun) return;
+  if (unsandboxedStep++ === 0) {
+    $("convert-unsandboxed").textContent = "Yes, convert without isolation";
+    return;
+  }
+  run(lastRun.title, lastRun.getPackage, { adoptId: lastRun.adoptId, allowUnsandboxed: true });
+});
 
 function friendlyError(e) {
   const msg = String(e && e.message ? e.message : e);
@@ -96,16 +118,32 @@ function friendlyError(e) {
   return msg;
 }
 
+// A package can be built to make the converter run forever, so it can be stopped, and stops by itself.
+const CONVERT_TIME_LIMIT_MS = 5 * 60_000;
+let stopConverting = null; // (error) => void while a conversion runs
+
 function convertInWorker(job) {
   return new Promise((resolve, reject) => {
     const w = new Worker("worker.js", { type: "module" });
-    w.onmessage = ({ data }) => { w.terminate(); data.ok ? resolve(data) : reject(new Error(data.error)); };
+    stopConverting = (error) => { w.terminate(); reject(error); };
+    const timer = setTimeout(() => stopConverting?.(new Error("Converting took longer than 5 minutes, so Fox Sake stopped. " +
+      "The extension may be too big or damaged, or made to do this.")), CONVERT_TIME_LIMIT_MS);
+    $("cancel").hidden = false;
+    const done = () => { clearTimeout(timer); stopConverting = null; $("cancel").hidden = true; };
+    resolve = after(resolve, done);
+    reject = after(reject, done);
+    w.onmessage = ({ data }) => { w.terminate(); data.ok ? resolve(data) : reject(Object.assign(new Error(data.error), { code: data.code })); };
     w.onerror = (e) => { w.terminate(); reject(new Error(e.message || "The converter crashed.")); };
     const transfer = job.bytes ? [job.bytes.buffer] : job.files.map(([, b]) => b.buffer);
     w.postMessage(job, transfer);
   });
 }
 
+const after = (fn, cleanup) => (value) => { cleanup(); fn(value); };
+
+$("cancel").addEventListener("click", () => stopConverting?.(new Cancelled("Nothing was converted.")));
+
+class Cancelled extends Error {}
 class NeedsAccess extends Error {}
 
 async function checkAccess() {
@@ -193,10 +231,8 @@ function replacementPlan(kind, installed, meta, fromStore) {
   }
 }
 
-async function showResult({ xpi, meta, report, classified, nonce }, { fromStore }) {
-  setProgress(false);
-  $("job-title").textContent = `${meta.name} ${meta.version}`;
-
+/** What installing `meta` would do to the add-on that's installed right now. */
+async function currentPlan(meta, fromStore) {
   let installed = null;
   try { installed = await browser.management.get(meta.geckoId); } catch { /* not installed */ }
   // The package fingerprint Fox Sake saved when it installed this add-on, if it's still that version.
@@ -207,22 +243,58 @@ async function showResult({ xpi, meta, report, classified, nonce }, { fromStore 
     incoming: { version: meta.version, sha256: meta.packageSha256 },
     fromStore,
   });
-  const plan = replacementPlan(kind, installed, meta, fromStore);
+  // Changes whenever the answer could: used to notice that the plan on screen is out of date.
+  const key = JSON.stringify([kind, installed?.version ?? null, record?.sha256 ?? null]);
+  return { key, kind, installed, record, plan: replacementPlan(kind, installed, meta, fromStore) };
+}
+
+/** Shows a plan: the status line, added permissions and which Install button there is. */
+async function renderPlan(meta, { key, installed, record, plan }) {
+  Object.assign(current, { planKey: key, confirm: plan.warning ?? null, older: plan.older ?? null, olderConfirmed: false });
   setStatus(plan.status, plan.error ? "error" : "");
   // What the installed version declared: Fox Sake's install record, else the last conversion of that
   // same version (saved with its report), else only what the browser says it was granted.
   const { reports: saved = {} } = await browser.storage.local.get("reports");
   const last = installed && saved[meta.geckoId]?.meta?.version === installed.version ? saved[meta.geckoId].meta : null;
+  if (current?.planKey !== key) return; // a newer plan was shown meanwhile
   const before = record?.permissions ? record : last?.permissions ? { permissions: last.permissions, permissionsFormat: last.permissionsFormat } : null;
   const added = installed ? addedPermissions(meta.permissions, before?.permissions ?? null, installed, before?.permissionsFormat ?? 1) : [];
   $("perm-added").hidden = !added.length;
   $("perm-added").textContent = added.length ? `This update adds: ${added.join(", ")}` : "";
+  // A downgrade has no normal Install button, only the separate, clearly labeled one.
+  $("install").hidden = !!plan.older;
+  $("install").textContent = plan.button ?? "";
+  $("install-older").hidden = !plan.older;
+  $("install-older").textContent = "Install older version…";
+}
+
+// The add-on can be installed, updated or removed elsewhere while a conversion is on screen, and the plan
+// (and its warnings) must match what the click will really replace. The Install click itself can't wait for
+// this check, because Firefox needs the install to start directly in the click.
+async function refreshPlan() {
+  const shown = current;
+  if (!shown?.token || shown.installed) return;
+  const now = await currentPlan(shown.meta, shown.fromStore);
+  if (shown !== current || shown.installed || now.key === shown.planKey) return;
+  $("install-hint").hidden = true;
+  await renderPlan(shown.meta, now);
+}
+window.addEventListener("focus", () => refreshPlan().catch(() => {}));
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshPlan().catch(() => {}); });
+
+async function showResult({ xpi, meta, report, classified, nonce }, { fromStore }) {
+  setProgress(false);
+  $("job-title").textContent = `${meta.name} ${meta.version}`;
 
   const summary = $("job-summary");
   summary.replaceChildren();
   const item = (cls, text) => summary.append(el("li", { className: cls, textContent: text }));
   const unsupported = classified.filter((f) => f.status === "unsupported");
   const experiments = classified.filter((f) => f.status === "experiment");
+  if (meta.format === "crx3" && !meta.webstoreSigned) item("warn", "This .crx isn't signed by the Chrome Web Store: it was packed somewhere else.");
+  if (meta.unsandboxed?.length) item("bad", `Not isolated, has all of the extension's permissions: ${meta.unsandboxed.join(", ")}`);
+  if (meta.permissionsAdded?.length) item("warn", `Permission added for ${browserName}: ${meta.permissionsAdded.join(", ")} (only for login prompts; see the report)`);
+  if (meta.permissionsDropped?.length) item("ok", `Left out, because Chrome ignores them too: ${meta.permissionsDropped.join(", ")}`);
   if (meta.shims.length) item("ok", `Patched for ${browserName}: ${meta.shims.join(", ")}`);
   for (const f of experiments) item("warn", `Experimental: ${f.title}${f.note ? `. ${f.note}` : ""}`);
   for (const f of unsupported) item("bad", `Won't work: ${f.title}${f.note ? `. ${f.note}` : ""}`);
@@ -233,16 +305,12 @@ async function showResult({ xpi, meta, report, classified, nonce }, { fromStore 
   const installUrl = URL.createObjectURL(new Blob([xpi], { type: "application/x-xpinstall" }));
   const saveUrl = URL.createObjectURL(new Blob([xpi], { type: "application/octet-stream" }));
   const reportUrl = URL.createObjectURL(new Blob([report], { type: "text/markdown" }));
-  current = { meta, installUrl, urls: [installUrl, saveUrl, reportUrl], confirm: plan.warning ?? null, older: plan.older ?? null };
+  current = { meta, installUrl, urls: [installUrl, saveUrl, reportUrl], fromStore };
   Object.assign($("save-xpi"), { href: saveUrl, download: `${base}.xpi` });
   Object.assign($("save-report"), { href: reportUrl, download: `${base}.report.md` });
-  // A downgrade has no normal Install button, only the separate, clearly labeled one.
-  $("install").hidden = !!plan.older;
-  $("install").textContent = plan.button ?? "";
   $("install").disabled = true; // enabled once the install token is saved, below
-  $("install-older").hidden = !plan.older;
-  $("install-older").textContent = "Install older version…";
   $("install-older").disabled = true;
+  await renderPlan(meta, await currentPlan(meta, fromStore));
   $("report").textContent = report;
   $("job-result").hidden = false;
   await showIdConflict(meta);
@@ -255,6 +323,7 @@ async function showResult({ xpi, meta, report, classified, nonce }, { fromStore 
   current.token = await prepareInstall(meta, nonce);
   $("install").disabled = false;
   $("install-older").disabled = false;
+  await refreshPlan(); // in case something changed while this was being prepared
 }
 
 // An installed add-on uses this extension's ID, but Fox Sake never recorded it as one of its own: it
@@ -334,7 +403,8 @@ $("install-older").addEventListener("click", () => {
 });
 
 browser.management.onInstalled.addListener(async (info) => {
-  if (current && info.id === current.meta.geckoId) {
+  if (current?.armed && info.id === current.meta.geckoId && info.version === current.meta.version) {
+    current.installed = true;
     const hint = $("install-hint");
     hint.className = "hint ok";
     hint.textContent = `Installed ${info.name} ${info.version}.`;
@@ -344,11 +414,13 @@ browser.management.onInstalled.addListener(async (info) => {
   }
   // Records Fox Sake's own installs (with the package fingerprint) and flags anyone else's.
   await noteInstalled(info, Date.now(), current?.armed ?? null);
+  await refreshPlan().catch(() => {});
   renderReplaced();
   refreshLibrarySoon();
 });
 browser.management.onUninstalled.addListener(async (info) => {
   await forgetAddon(info.id);
+  await refreshPlan().catch(() => {});
   renderReplaced();
   refreshLibrarySoon();
 });

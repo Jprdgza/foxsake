@@ -10,6 +10,12 @@ const ZIP_LOCAL = [0x50, 0x4b, 0x03, 0x04]; // "PK\3\4"
 const ZIP_EMPTY = [0x50, 0x4b, 0x05, 0x06]; // "PK\5\6" (empty archive)
 const MAX_HEADER = 1024 * 1024; // a real CRX header is a few KB; refuse absurd sizes
 
+/**
+ * SHA-256 of the public key the Chrome Web Store signs every package with, next to the extension's own key
+ * (kPublisherKeyHash in Chromium's components/crx_file/crx_verifier.cc). Chrome requires it for store installs.
+ */
+export const WEBSTORE_PUBLISHER_KEY_SHA256 = "61f7f2a6bfcf74cd0bc1fe2497cc9b04254c658f79f2145392867ea8366367cf";
+
 export class CrxError extends Error {}
 
 const startsWith = (bytes, sig, at = 0) => sig.every((b, i) => bytes[at + i] === b);
@@ -79,7 +85,7 @@ function readFields(buf) {
 function parseCrx3Header(header) {
   const proofs = [];
   let crxId = null;
-  let signedHeaderData = new Uint8Array(0);
+  let signedHeaderData = null;
   for (const { field, bytes } of readFields(header)) {
     if (field === 2 || field === 3) {
       // AsymmetricKeyProof { bytes public_key = 1; bytes signature = 2; }
@@ -90,12 +96,15 @@ function parseCrx3Header(header) {
       proofs.push({ type: field === 2 ? "rsa" : "ecdsa", key: key.bytes, signature: signature.bytes });
     } else if (field === 10000) {
       // signed_header_data: a serialized SignedData { bytes crx_id = 1; }
+      if (signedHeaderData) throw new CrxError("Malformed CRX3 header (signed_header_data appears more than once).");
       signedHeaderData = bytes;
-      const id = readFields(bytes).find((f) => f.field === 1);
+      const ids = readFields(bytes).filter((f) => f.field === 1);
+      if (ids.length > 1) throw new CrxError("Malformed CRX3 header (crx_id appears more than once).");
+      const [id] = ids;
       if (id && id.bytes.length === 16) crxId = bytesToChromeId(id.bytes);
     }
   }
-  return { proofs, crxId, signedHeaderData };
+  return { proofs, crxId, signedHeaderData: signedHeaderData ?? new Uint8Array(0) };
 }
 
 // --- Signature checks (WebCrypto, so the same code runs in Node and in the add-on) ------
@@ -171,12 +180,13 @@ async function verifyProof({ type, key, signature }, data) {
  * from a public key whose signature over this exact package verifies (`verified: true`);
  * anything else (plain ZIPs, CRX3 files without a crx_id) has `chromeId: null`.
  * @param {Uint8Array} bytes
- * @returns {Promise<{format: "crx3"|"zip", zip: Uint8Array, chromeId: string|null, publicKey: Uint8Array|null, verified: boolean}>}
+ * @returns {Promise<{format: "crx3"|"zip", zip: Uint8Array, chromeId: string|null, publicKey: Uint8Array|null, verified: boolean, webstoreSigned: boolean}>}
+ *   `webstoreSigned`: also signed with the Chrome Web Store's own key (`publisherKeySha256` is only for tests).
  */
-export async function unwrapCrx(bytes) {
+export async function unwrapCrx(bytes, { publisherKeySha256 = WEBSTORE_PUBLISHER_KEY_SHA256 } = {}) {
   if (!(bytes instanceof Uint8Array)) bytes = new Uint8Array(bytes);
   if (startsWith(bytes, ZIP_LOCAL) || startsWith(bytes, ZIP_EMPTY)) {
-    return { format: "zip", zip: bytes, chromeId: null, publicKey: null, verified: false };
+    return { format: "zip", zip: bytes, chromeId: null, publicKey: null, verified: false, webstoreSigned: false };
   }
   if (bytes.length < 12 || !startsWith(bytes, MAGIC)) {
     throw new CrxError("Not a Chrome extension: missing the 'Cr24' signature (and not a ZIP either).");
@@ -185,6 +195,7 @@ export async function unwrapCrx(bytes) {
   let zip;
   let chromeId = null;
   let publicKey = null;
+  let webstoreSigned = false;
 
   if (version === 3) {
     const headerLen = u32(bytes, 8);
@@ -201,6 +212,7 @@ export async function unwrapCrx(bytes) {
         throw new CrxError("This CRX's signature is invalid: the file was modified or forged after it was signed.");
       }
     }
+    for (const { key } of proofs) webstoreSigned ||= (await sha256Hex(key)) === publisherKeySha256;
     if (crxId) {
       for (const p of proofs) {
         if ((await chromeIdFromPublicKey(p.key)) === crxId) { publicKey = p.key; break; }
@@ -217,7 +229,12 @@ export async function unwrapCrx(bytes) {
     throw new CrxError(`Unsupported CRX version ${version} (Fox Sake only reads CRX3).`);
   }
 
-  return { format: "crx3", zip, chromeId, publicKey, verified: !!chromeId };
+  return { format: "crx3", zip, chromeId, publicKey, verified: !!chromeId, webstoreSigned };
+}
+
+async function sha256Hex(bytes) {
+  const d = new Uint8Array(await subtle().digest("SHA-256", bytes));
+  return [...d].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
 function checkZip(zip) {

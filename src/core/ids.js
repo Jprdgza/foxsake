@@ -3,7 +3,10 @@
 // The ID decides which installed add-on a package replaces and whose saved data it gets. With signing
 // off, Firefox installs any .xpi with an existing ID as an update of that add-on. So since 2.0.5 each
 // extension gets an ID nobody can guess: <base>-<16 random hex>@foxsake, picked once and then reused
-// for every update Fox Sake makes. <base> is the verified Chrome ID, or local-<hash> for unsigned files.
+// for every update Fox Sake makes. The random part isn't a secret an extension keeps: its own code (and
+// code it injects into pages) can read runtime.id and pass it on. It only stops someone who knows nothing
+// but the extension. What proves that an installed add-on is Fox Sake's build is the per-build nonce (see
+// piece-foxsake-check.js). <base> is the verified Chrome ID, or local-<hash> for unsigned files.
 // Add-ons converted before 2.0.5 keep their old <base>@foxsake ID, so they don't lose their data.
 
 export const ID_SUFFIX = "@foxsake";
@@ -20,6 +23,11 @@ export function idBase(geckoId) {
 export function chromeIdOf(geckoId) {
   const base = idBase(geckoId);
   return base && !base.startsWith("local-") ? base : null;
+}
+
+/** The random part of a converted add-on's ID, or null for the old form without one. */
+export function randomPart(geckoId) {
+  return ID_RE.exec(String(geckoId))?.[2] ?? null;
 }
 
 /** True for the old, guessable form <base>@foxsake. */
@@ -82,8 +90,21 @@ export function redactId(geckoId) {
   return m && m[2] ? `${m[1]}-…${ID_SUFFIX}` : String(geckoId ?? "");
 }
 
-/** `text` with every occurrence of `geckoId` replaced by redactId(geckoId). */
+/**
+ * `text` without the random part of `geckoId`: the whole ID, the random part on its own, and pieces of it
+ * next to the base or the suffix (left when something cut the text in the middle of the ID).
+ */
 export function redactText(text, geckoId) {
-  const hidden = redactId(geckoId);
-  return geckoId && hidden !== geckoId ? String(text).split(geckoId).join(hidden) : String(text);
+  let out = String(text);
+  const base = idBase(geckoId);
+  const random = randomPart(geckoId);
+  if (!random) return out;
+  const swap = (from, to) => { if (out.includes(from)) out = out.split(from).join(to); };
+  swap(geckoId, redactId(geckoId));
+  swap(random, "…");
+  for (let n = random.length - 1; n > 0; n--) {
+    swap(`${base}-${random.slice(0, n)}`, `${base}-…`);
+    swap(`${random.slice(-n)}${ID_SUFFIX}`, `…${ID_SUFFIX}`);
+  }
+  return out;
 }

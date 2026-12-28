@@ -28,13 +28,21 @@ export function safePath(name) {
 export function readZip(zipBytes) {
   let total = 0;
   let count = 0;
+  // Two entries for one path: tools disagree on which one counts, so a checker and the browser could see
+  // different files. Compared without case, because macOS and Windows would merge those too. Counted here,
+  // from the ZIP's own list: the object fflate returns has already dropped exact duplicates.
+  const seen = new Map();
   const raw = unzipSync(zipBytes, {
     filter(file) {
       count++;
       total += file.originalSize ?? 0;
       if (count > MAX_FILES) throw new Error(`Archive has more than ${MAX_FILES} files; refusing.`);
       if (total > MAX_TOTAL_UNZIPPED) throw new Error("Archive expands to more than 512 MB; refusing.");
-      return !file.name.endsWith("/");
+      if (/[\\/]$/.test(file.name)) return false; // a folder
+      const key = safePath(file.name).normalize("NFC").toLowerCase();
+      if (seen.has(key)) throw new Error(`The archive has two files for the same path (${seen.get(key)} and ${file.name}); refusing.`);
+      seen.set(key, file.name);
+      return true;
     },
   });
   // Declared sizes in a ZIP can lie, so also check what was actually decompressed.
@@ -52,7 +60,7 @@ export function readZip(zipBytes) {
 /** Writes a Map<path, Uint8Array> into a deterministic ZIP (sorted, fixed timestamps). */
 export function writeZip(files) {
   const entries = {};
-  const fixedTime = new Date("2020-01-01T00:00:00Z");
+  const fixedTime = new Date(2020, 0, 1); // local parts, because fflate writes local time: same bytes in every time zone
   for (const path of [...files.keys()].sort()) {
     entries[path] = [files.get(path), { level: 9, mtime: fixedTime }];
   }
@@ -111,4 +119,21 @@ export function parseLenientJson(text) {
     }
     return JSON.parse(out.replace(/,(\s*[}\]])/g, "$1"));
   }
+}
+
+export const MAX_READ = 4096; // how far the searches below look for the end of what they found
+
+/**
+ * The first real `<name …>` start tag: {start, end} (end is after the ">"), or null. `name` is lower case.
+ * Each candidate is read for at most MAX_READ characters and never twice, so hostile files can't make it slow.
+ */
+export function findTag(html, name) {
+  const re = new RegExp(`<${name}(?=[\\s/>])`, "gi");
+  let close = -1; // the next ">" at or after the candidate; found once and reused
+  for (let m; (m = re.exec(html)); ) {
+    if (close < m.index) close = html.indexOf(">", m.index);
+    if (close === -1) return null;
+    if (close - m.index <= MAX_READ) return { start: m.index, end: close + 1 };
+  }
+  return null;
 }

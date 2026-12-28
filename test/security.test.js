@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
@@ -54,11 +55,13 @@ test("a validly signed CRX keeps its Chrome ID", async () => {
 test("store downloads must be signed by the extension that was asked for", async () => {
   const asked = signingKey();
   const other = signingKey();
+  const store = signingKey(); // stands in for the Web Store's own key
+  const publisherKeySha256 = createHash("sha256").update(store.der).digest("hex");
   const pkg = makeZip({ "manifest.json": JSON.stringify({ manifest_version: 3, name: "x", version: "1" }) });
   const id = idFromKey(asked.der);
-  const ok = await convert(makeCrx3(pkg, asked), { chromeId: id, targetVersion: "140.0" });
+  const ok = await convert(makeCrx3(pkg, [asked, store]), { chromeId: id, publisherKeySha256, targetVersion: "140.0" });
   assert.equal(ok.meta.idBase, id);
-  await assert.rejects(convert(makeCrx3(pkg, other), { chromeId: id, targetVersion: "140.0" }), /signed as extension/);
+  await assert.rejects(convert(makeCrx3(pkg, [other, store]), { chromeId: id, publisherKeySha256, targetVersion: "140.0" }), /signed as extension/);
   await assert.rejects(convert(pkg, { chromeId: id, targetVersion: "140.0" }), /isn't signed/);
 });
 

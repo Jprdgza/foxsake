@@ -3,6 +3,59 @@
 Notable changes to Fox Sake. Versions follow [semver](https://semver.org). Since 2.0.0 the add-on
 and the CLI share one version number.
 
+## 2.0.7 — 2026-12-28
+
+Security fixes from the second December 2026 review.
+
+### Security
+
+- **The CLI no longer runs `web-ext` config files from the folder you start it in (FS-01).** `web-ext` looks
+  for files such as `web-ext-config.mjs` in the current folder and runs them, so converting something from a
+  folder with a planted file (Downloads, say) could run that file. Fox Sake now turns this off and starts
+  `web-ext` in an empty temporary folder. It also no longer checks npm for `web-ext` updates.
+- **Websites can't read a converted add-on's ID or check value (FS-02).** Extensions that let websites load `*`,
+  `*.json` or `*.js` also exposed the files Fox Sake adds. Those patterns are now replaced with the exact
+  files of the original extension, and a conversion that would still expose them is refused. The docs no
+  longer call the ID secret: extensions can reveal it themselves, and the check value is the real proof.
+- **Other extensions can only message a converted one if its manifest allows it (FS-04).** Firefox ignores
+  `externally_connectable.ids` and lets every add-on in. Fox Sake now enforces Chrome's rule for messages and
+  connections. Listed extensions are recognized by the exact ID Fox Sake gave them; others are blocked and the
+  report names them.
+- **Sandboxed pages stay isolated on Firefox before 154 (FS-03).** Older versions ignore the manifest's
+  `sandbox` key, so those pages ran with all of the extension's permissions. Fox Sake now shows them in a
+  sandboxed frame. If a page can't be isolated, the conversion stops unless you confirm a red warning (command
+  line: `--allow-unsandboxed`).
+- **Permissions Chrome ignores no longer switch on in Firefox (FS-05).** Things like `webRequestBlocking` in
+  Manifest V3 or Firefox-only permissions are left out and listed. Extensions that answer login prompts still get
+  `webRequestBlocking`, which Firefox needs, but a shim refuses it for anything else, and the report says it was added.
+- **Reports no longer leak parts of the private ID or your folder names (FS-06).** Long values were shortened
+  before the ID was hidden, which could leave part of it. The source is now only the file or folder name.
+- **A crafted package can't freeze the converter (FS-07).** Two searches got extremely slow on repeated text;
+  they now read each part once. The Fox Sake page also has a Cancel button and stops after 5 minutes.
+- **The command line can't pick up the wrong package (FS-08).** A store ID or link always means the store, even if a
+  file in the current folder has that name (write `./name` for the file). Converted files now have the extension's ID
+  in their name, and Fox Sake refuses to install or run one that changed after it was made.
+- **`foxsake run` only deletes its own folder (FS-09).** A file with a name like `...xpi` could make it delete other
+  things in `out/`. It now unpacks into a new folder each time and checks the location before deleting it.
+- **The check before replacing an add-on also reads the old `applications` key (FS-10).** Firefox still accepts an ID
+  there, so an older version using it could slip past the downgrade check. Files with no ID or two IDs are refused.
+- **Package text can't control your terminal (FS-11).** Names, versions and error messages from a package are printed
+  without control characters and text-direction tricks.
+- **Archives with two files for the same path are refused (FS-12).** Programs disagree on which one counts, so what was
+  checked could differ from what runs. Names that only differ in upper and lower case count as the same.
+- **The command line's files are private (FS-13).** `out/` holds the private IDs of your converted extensions. Only
+  your account can read it now, existing files included, and its records can't be left half-written.
+- Updated the command line's dependencies (`web-ext`, `parse5`, `css-what`, `semver`, `minimatch`). It now needs Node.js
+  20.19 or later, and the install steps use `npm ci` (FS-14).
+- Builds are identical in every time zone (FS-15).
+- Store downloads must carry the Chrome Web Store's own signature, as Chrome requires. A `.crx` file from elsewhere
+  is labeled, and unclear signature headers are refused (FS-16).
+- The developer test driver only accepts requests addressed to `127.0.0.1` or `localhost` (FS-16).
+- The command line asks before starting a Zen app outside the Applications folders (FS-16).
+- The Fox Sake page notices when an extension is installed, updated or removed while a conversion is on screen, and
+  updates what the Install button says and warns about (FS-16).
+- Fox Sake's own pages have a strict content policy: only their own files, and only Google's download servers (FS-16).
+
 ## 2.0.6 — 2026-12-05
 
 Security fixes from the December 2026 review of 2.0.5.

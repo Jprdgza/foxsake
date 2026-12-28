@@ -145,3 +145,12 @@ test("hidden elements stay hidden even when their style sets display (found in a
   const css = readFileSync(join(ROOT, "addon", "app", "app.css"), "utf8");
   assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;?\s*\}/);
 });
+
+test("the add-on's pages can only load their own files and reach Google's download servers (FS-16)", () => {
+  const m = JSON.parse(readFileSync(new URL("../addon/manifest.json", import.meta.url), "utf8"));
+  const csp = Object.fromEntries(m.content_security_policy.extension_pages.split(";").map((d) => { const [k, ...v] = d.trim().split(/\s+/); return [k, v.join(" ")]; }));
+  assert.deepEqual(csp, {
+    "default-src": "'none'", "script-src": "'self'", "worker-src": "'self'", "style-src": "'self'", "img-src": "'self'",
+    "connect-src": "'self' https://clients2.google.com https://clients2.googleusercontent.com", "form-action": "'none'", "base-uri": "'none'",
+  });
+});

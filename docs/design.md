@@ -41,7 +41,9 @@ Signatures are checked with WebCrypto, so the CLI and the add-on run the same co
   and the ZIP. Proofs can be RSASSA-PKCS1-v1_5/SHA-256 (header field 2) or ECDSA P-256/SHA-256
   (field 3, DER signatures). Every proof must verify, as in Chrome, and `crx_id` must be the
   SHA-256 prefix of one of the keys that signed. Store downloads carry two proofs: the developer's key
-  and the Web Store's publisher key.
+  and the Web Store's publisher key. A store download without the publisher's (`WEBSTORE_PUBLISHER_KEY_SHA256`,
+  from Chromium) is refused, as in Chrome; a local `.crx` without it is converted, and the report says so.
+  A header with more than one `signed_header_data` or `crx_id` is refused.
 
 ## Add-on IDs
 
@@ -62,14 +64,17 @@ An installed ID is only reused if Fox Sake recorded it as its own (`reusableIds(
 in the add-on, a value of `storage.local.ids` or a key of `storage.local.reports`; in the CLI, a value of
 `out/ids.json` or a key of `out/registry.json`. Anyone can install an `.xpi` called
 `<chromeId>-0000000000000000@foxsake`; if Fox Sake adopted every installed ID of the right shape, that
-person would choose the "secret" ID, and the user's next real conversion would install over their add-on as
+person would choose the ID, and the user's next real conversion would install over their add-on as
 a plain "Update". An unrecorded add-on with the same base doesn't lend its ID: the conversion gets a fresh
 random ID and installs next to it. The page shows a red notice ("An add-on Fox Sake has no record of
 already uses this extension's ID") with a separate button that asks twice before adopting that ID anyway;
 the CLI prints the same explanation and only adopts it with `--adopt-id`. Add-ons converted before 2.0.5
 (`<chromeId>@foxsake`) keep working as long as they are in `reports` or the registry.
 
-The random part is a secret, so it's hidden wherever a person might share it (`redactId()` /
+The random part is not a secret an extension keeps. Extension code can read `runtime.id` and send it
+anywhere, on purpose or by accident (in a URL, a message to a page, a log). It only keeps out someone who
+knows nothing but which extension is used. The real check that an installed add-on is Fox Sake's build is the
+per-build nonce (below). The random part is still hidden wherever a person might share it (`redactId()` /
 `redactText()`): the report shows `<base>-…@foxsake` everywhere, the after-manifest and the manifest-changes
 table included, and so does the CLI's terminal output. The full ID stays in Fox Sake's own storage
 (`storage.local`, `out/ids.json`, `out/registry.json`) and in the `.xpi`, which the page offers as
@@ -77,6 +82,15 @@ table included, and so does the CLI's terminal output. The full ID stays in Fox 
 with signing off, Firefox installs any `.xpi` that carries an existing ID as an update of that add-on, data
 included, and a Chrome ID is public. Add-ons converted before 2.0.5 keep `<base>@foxsake`, since a new ID
 would mean starting with empty storage; the watcher below covers them.
+
+Neither the ID nor the nonce may be readable by websites. Extensions often list `*` or `*.js` in
+`web_accessible_resources`, which after conversion would also cover the rewritten `manifest.json` and
+`foxsake/`. `expandWebAccessible()` (`src/core/war.js`) therefore replaces every entry with the exact files it
+matches in the original package, before anything is added (Firefox's rule: anchored at the root, `*` crosses
+folders). `manifest.json` and `foxsake/` are left out even when listed by name, files whose own name contains
+`*` too (they would act as patterns), and entries that cover nothing are dropped. After the build,
+`assertNothingPrivateAccessible()` searches every file websites can load for the ID, its random part and the
+nonce, and refuses the conversion if it finds one.
 
 ### Replacements Fox Sake didn't make
 
@@ -184,6 +198,27 @@ Notable details:
   `vendor/public_suffix_list.dat`; `scripts/build-assets.js` checks it against the SHA-256 and date recorded
   there and compiles it into `generated/assets.js`. Fox Sake also drops a few shared hosts that aren't on the
   list (`amazonaws.com`, `glitch.me`, `blogspot.<suffix>`), which is stricter than Chrome.
+- **Sandbox pages** (`src/core/sandbox.js`, not a shim piece): pages in `sandbox.pages` run in Chrome without
+  extension APIs. Firefox has the key from 154. The list is read from the original manifest and matched to the
+  real file names; those pages never get a shim. For 154 and later the key is kept and `strict_min_version`
+  becomes 154.0, because an older Firefox would ignore it. For older targets the page moves to
+  `<name>.foxsake-sandboxed.html` and a wrapper at the old path shows it in `<iframe sandbox="allow-scripts">`
+  and relays messages, checking `event.source` in both directions. The manifest's sandbox policy goes into a
+  `<meta>` tag. Tested in Firefox ESR 153: no `chrome`/`browser` object, opaque origin, `eval` works.
+  A page that can't be wrapped (not HTML) stops the conversion unless the user confirms.
+- **external-guard**: Firefox delivers `onMessageExternal` and `onConnectExternal` from every installed add-on.
+  Chrome's rule is: no `externally_connectable` key, all extensions may connect; with the key, only those in
+  `ids` (`"*"` means all; missing or empty means none). When the key is there and doesn't allow all, this piece
+  wraps both events in the background and in extension pages, before extension code runs: messages from other
+  senders are dropped, their ports disconnected. `ids` holds Chrome IDs, and anyone can name an add-on
+  `<chromeId>-…@foxsake`, so a listed extension is only accepted under the exact Firefox ID Fox Sake has on
+  record for it (`recordedIds`, which never includes IDs taken over with `--adopt-id`). Listed extensions Fox
+  Sake doesn't know are blocked, and the report says so. The piece loads right after `foxsake-check`, whose own
+  listener is already on the real event, and the website bridge uses `onMessage`, so neither is affected.
+- **web-request-guard**: Manifest V3 in Chrome ignores `webRequestBlocking`, but Firefox grants it. It's dropped,
+  like every permission only Firefox knows (`FIREFOX_ONLY_PERMISSIONS`) and websites listed in MV3 `permissions`.
+  `webRequestAuthProvider` still needs it for `onAuthRequired` (LastPass), so it's added back there, and this
+  piece refuses `"blocking"` on every other `webRequest` event: an error in the console, no listener, as in Chrome.
 - **foxsake-check**: added to every conversion; answers Fox Sake's replacement check (see
   "Replacements Fox Sake didn't make").
 
@@ -192,10 +227,14 @@ Notable details:
 - Output file names use `safeFilePart()`, because `version` comes from the package and could contain `../`.
 - Downloads are streamed with a 300 MB cap; ZIPs are capped at 20,000 entries and 512 MB (declared and actual).
 - Folder input never follows symlinks.
+- `web-ext` is only started by `src/node/web-ext.js`, always with `--no-config-discovery`, absolute paths, and
+  a new empty folder as its current folder. Otherwise it would run JavaScript config files from the folder
+  Fox Sake was started in, or from the extracted package. `NO_UPDATE_NOTIFIER` turns off its npm version check.
 - The add-on's background only accepts `{type: "foxsake-add", id: <string of 32 a–p letters>}` from Web Store pages, and its pages never build HTML from strings.
 - The website bridge trusts Firefox's `sender.url`, never a URL inside the message, and re-checks it
   against the extension's `externally_connectable` patterns.
-- `scripts/zen-driver.js` refuses requests that carry an `Origin` header or lack `x-foxsake-driver: 1`,
+- `scripts/zen-driver.js` refuses requests that carry an `Origin` header or lack `x-foxsake-driver: 1`, or
+  whose `Host` isn't `127.0.0.1` or `localhost` with its port,
   so web pages can't use it (a custom header forces a CORS preflight, which it never answers).
 - Lookups in Fox Sake's own tables keyed by manifest content (the BCD support table, `KNOWN_DROPS`,
   permission notes, report titles) use `Object.hasOwn`, so a permission or key called `hasOwnProperty`,
@@ -204,10 +243,12 @@ Notable details:
   (Markdown punctuation and `<`, `>`), file paths, snippets and manifest values are code spans, and the
   before/after manifests are fenced with more backticks than any run inside them, so a name containing
   `` ``` `` can't close the fence. The CLI's lint section does the same.
-- `npm audit`: on 2026-12-05 `npm audit fix` updated `cross-spawn` (used by `eslint` inside `web-ext`'s
-  linter) to 7.1.2 and `node-forge` (used by `@devicefarmer/adbkit`, for Firefox on Android) to 1.4.4.
-  Neither was reachable on macOS: the `cross-spawn` advisories are about Windows, and Fox Sake never talks
-  to Android devices. `npm audit` now reports 0 vulnerabilities.
+- Dependencies: `web-ext` is only used by the CLI and brings in many packages. `overrides` in `package.json` moves
+  `parse5`, `css-what` and `minimatch` to versions without known holes where a package still asks for an old one.
+  Run `npm audit` for the current state. On 2026-12-28 one advisory was left: `domutils` (through `cheerio` in the
+  linter) is slow on deeply nested HTML, and the fixed version breaks `cheerio`. A hostile package could only make
+  the lint step slow, and that is stopped after 3 minutes. The add-on doesn't contain any of these packages.
+- The CLI's `web-ext` would contact npm to look for a newer version; Fox Sake turns that off.
 
 ## Compatibility testing
 
@@ -304,5 +345,5 @@ make that harder, not impossible:
   deletes them only after you type "yes".
 
 The real fix is for Fox Sake itself to be signed by Mozilla, with automatic updates, so that a file someone
-sends can't install over it; see HANDOFF.md.
+sends can't install over it.
 

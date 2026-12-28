@@ -54,14 +54,15 @@ If you used Fox Sake 1.0, run `foxsake doctor` once to remove its old helper pro
 Each extension gets its own Firefox ID (`<chromeId>-<random>@foxsake`), and Fox Sake reuses it for updates,
 so they keep its settings, storage and logins. Fox Sake only reuses IDs it recorded itself: if an add-on it
 has no record of already uses an extension's ID, the conversion gets a new ID and installs separately, and
-Fox Sake shows a red notice (the CLI needs `--adopt-id` to take that ID over). Part of the ID is random and
-kept private (reports hide it), so someone who only knows the extension can't build a file that installs over
-it. Someone who can read your profile folder, or who has the `.xpi` itself, can. If a converted extension is
+Fox Sake shows a red notice (the CLI needs `--adopt-id` to take that ID over). Part of the ID is random, so
+someone who only knows which extension you use can't build a file that installs over it. Don't count on it
+staying unknown, though: an extension can tell anyone its own ID, for example the websites it runs on, and
+so can your profile folder or the `.xpi` itself. If a converted extension is
 replaced by a file Fox Sake didn't install anyway (for example one converted before 2.0.5, which keeps its
 old `<chromeId>@foxsake` ID), Fox Sake shows a red warning and asks you to remove it. It notices right away
 if its page or background happens to be active, and otherwise at the next check (at startup and every 15
-minutes). Each build Fox Sake makes also carries a private random value that the extension gives only to Fox
-Sake, so a swap for a different file with the same version number is caught at the next check too, unless
+minutes). What really proves an add-on is the one Fox Sake installed is a check value: each build carries its
+own private random number, which its background script gives only to Fox Sake and websites can't load. So a swap for a different file with the same version number is caught at the next check too, unless
 whoever made it could read that value from your profile. Extensions converted before 2.0.6, and ones you
 confirmed with **I installed it myself**, only get the version check until Fox Sake installs them again.
 When an update asks for new permissions, Fox Sake lists them in red above the Install button, including new sites its content scripts run on and permissions that move from optional
@@ -79,19 +80,20 @@ of the ones you've converted. Nothing is sent anywhere else, and there's no anal
 
 ## Command-line version
 
-Same converter, plus a `web-ext lint` check before installing. macOS and Node.js 20+.
+Same converter, plus a `web-ext lint` check before installing. macOS and Node.js 20.19+. `npm ci` installs exactly the
+versions in the lockfile.
 
 ```bash
 git clone https://github.com/Jprdgza/foxsake.git
 cd foxsake
-npm install
+npm ci
 npm link        # puts `foxsake` on your PATH
 ```
 
 ```bash
 foxsake <web store url | extension id | file.crx | file.zip | folder>   # convert + install
 foxsake scan <source>       # report Chrome-only usage without converting
-foxsake convert <source>    # convert only: out/<name>-<version>.xpi + out/<name>.report.md
+foxsake convert <source>    # convert only: out/<name>-<id>-<version>.xpi + out/<name>-<id>.report.md
 foxsake install <name>      # install something already converted
 foxsake list                # converted extensions, installed versions, shims used
 foxsake update [name]       # rebuild + reinstall anything with a newer store version
@@ -113,6 +115,9 @@ turns `side_panel` into `sidebar_action`, and drops keys and permissions that Fi
 support. Support is decided by [`@mdn/browser-compat-data`](https://github.com/mdn/browser-compat-data)
 for the installed Zen's Gecko version, not by a hand-written list.
 
+Patterns in `web_accessible_resources` (such as `*`) are replaced with the extension's own files they cover,
+so websites can't load `manifest.json` or the files Fox Sake adds, which contain the ID and the check value.
+
 **Shims.** A shim is injected only if the static scan or the manifest shows the extension needs it:
 
 | Shim | Purpose |
@@ -121,6 +126,8 @@ for the installed Zen's Gecko version, not by a hand-written list.
 | `offscreen` | `chrome.offscreen` as a hidden iframe in the background page (which already has a DOM) |
 | `sidePanel` | `chrome.sidePanel` → `sidebarAction` |
 | `external`, `external-bridge` | Lets sites in `externally_connectable` call `chrome.runtime.sendMessage(id, …)` (main-world script → `postMessage` → content script → `onMessageExternal`). Like Chrome, patterns that cover a whole public suffix (`*.github.io`, `*.co.uk`) are ignored, using the full [Public Suffix List](https://publicsuffix.org/) |
+| `external-guard` | Other extensions can only message or connect to this one if its manifest lets them (`externally_connectable.ids`), as in Chrome. A listed extension is recognized by the exact Firefox ID Fox Sake gave it, so it has to be converted first |
+| `web-request-guard` | For extensions that answer login prompts: Firefox needs the stronger `webRequestBlocking` permission for that, so blocking listeners are refused everywhere else, as in Chrome |
 | `foxsake-check` | Always added: gives Fox Sake this build's private random value, so it can tell if the extension was swapped |
 | `id-remap` | Messages addressed to the old Chrome ID go to the new Firefox ID |
 | `manifest-extras` | `getManifest()` still returns removed fields such as `update_url` |
@@ -144,19 +151,19 @@ See [docs/design.md](docs/design.md) for the details.
 
 ## Reports
 
-Every conversion produces a report (the add-on's **Save report**, or `out/<name>.report.md` from the CLI). It lists the compatibility findings (with file and line), the shims
+Every conversion produces a report (the add-on's **Save report**, or `out/<name>-<id>.report.md` from the CLI). It lists the compatibility findings (with file and line), the shims
 injected and why, every manifest change with a before/after, the rewritten files, and the
 CLI's `web-ext lint` results. If lint finds an error in `manifest.json`, the CLI stops instead of
 handing Zen a package it would reject as "corrupt".
 
 Reports are safe to share: they show each add-on's Firefox ID as `<chromeId>-…@foxsake`, without the random
 part. The `.xpi` itself (**Save private backup** in the add-on, `out/*.xpi` from the CLI) does contain the
-full ID, so keep it to yourself.
+full ID and the check value, so keep it to yourself.
 
 ## Building the add-on
 
 ```bash
-npm install
+npm ci
 npm run build:addon      # out/foxsake-<version>.xpi and the unpacked out/addon/
 ```
 

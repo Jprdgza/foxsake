@@ -5,25 +5,53 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { execFileSync, spawn } from "node:child_process";
+import { cleanValue } from "./terminal.js";
 import { readZip } from "../core/archive.js";
 import { SOURCE_FILE, declaredPermissions } from "../core/convert.js";
 
 const SUPPORT_DIR = join(homedir(), "Library", "Application Support", "zen");
 
-export function findZenApp() {
-  const candidates = [process.env.FOXSAKE_ZEN_APP, "/Applications/Zen.app", join(homedir(), "Applications", "Zen.app")].filter(Boolean);
-  for (const c of candidates) if (existsSync(join(c, "Contents", "MacOS", "zen"))) return c;
+/** Where Zen is looked for (tests replace these). */
+export const where = {
+  standard: () => ["/Applications/Zen.app", join(homedir(), "Applications", "Zen.app")],
+  spotlight: () => execFileSync("mdfind", ["kMDItemCFBundleIdentifier == 'app.zen-browser.zen'"], { encoding: "utf8" }),
+};
+
+/**
+ * Zen's location: {path, trusted}. An app in the standard folders, or one the user named with FOXSAKE_ZEN_APP,
+ * is trusted. One that only Spotlight knows could be anything that calls itself Zen, in any folder, so it isn't
+ * started before the user agrees (confirmZen). Reading its version number is harmless.
+ */
+export function locateZen() {
+  const candidates = [process.env.FOXSAKE_ZEN_APP, ...where.standard()].filter(Boolean);
+  for (const c of candidates) if (existsSync(join(c, "Contents", "MacOS", "zen"))) return { path: c, trusted: true };
   try {
-    const found = execFileSync("mdfind", ["kMDItemCFBundleIdentifier == 'app.zen-browser.zen'"], { encoding: "utf8" }).split("\n").find(Boolean);
-    if (found && existsSync(join(found, "Contents", "MacOS", "zen"))) return found;
+    const found = where.spotlight().split("\n").find((p) => p && existsSync(join(p, "Contents", "MacOS", "zen")));
+    if (found) return { path: found, trusted: found === confirmed };
   } catch {}
   return null;
 }
 
+let confirmed = null; // an app outside the standard folders the user agreed to run, for this run only
+
+export const findZenApp = () => locateZen()?.path ?? null;
+
+/** Call before anything that starts Zen. `ask(question)` resolves to the user's answer, or is null without a terminal. */
+export async function confirmZen(ask) {
+  const app = locateZen();
+  if (!app || app.trusted) return;
+  const found = `Zen isn't in the Applications folder, but there's an app that says it's Zen here:\n  ${cleanValue(app.path)}`;
+  const hint = `If that's your Zen, move it to Applications, or run: export FOXSAKE_ZEN_APP=/path/to/Zen.app`;
+  if (!ask) throw new Error(`${found}\nFox Sake doesn't start it without asking. ${hint}`);
+  if ((await ask(`${found}\nStart it? Type "yes" to continue: `)).trim().toLowerCase() !== "yes") throw new Error(`Not starting that app. ${hint}`);
+  confirmed = app.path;
+}
+
 export function zenBinary() {
-  const app = findZenApp();
+  const app = locateZen();
   if (!app) throw new Error("Couldn't find Zen. Install it in /Applications, or set FOXSAKE_ZEN_APP=/path/to/Zen.app.");
-  return join(app, "Contents", "MacOS", "zen");
+  if (!app.trusted) throw new Error("Internal error: starting a Zen that wasn't confirmed.");
+  return join(app.path, "Contents", "MacOS", "zen");
 }
 
 /** The Gecko (Firefox engine) version Zen is built on, e.g. "160.0". */
