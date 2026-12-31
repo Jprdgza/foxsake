@@ -5,6 +5,7 @@
 // add-on, or one converted with the command-line version) isn't listed or offered updates.
 import { latestVersion, compareVersions } from "../lib/core/webstore.js";
 import { chromeIdOf, idBase, reusableIds } from "../lib/core/ids.js";
+import { comparableBytes } from "../lib/core/integrity.js";
 import { newPermissions, PERMISSIONS_FORMAT } from "../lib/core/replace.js";
 
 const OWN_ID = "button@foxsake";
@@ -321,7 +322,7 @@ export async function updateBadge() {
 // --- Fox Sake's own files ------------------------------------------------------------------------
 // The build writes integrity.json: the SHA-256 of every other file in the add-on. An add-on can't read
 // its own files from disk, but it can fetch them from its own moz-extension:// URLs, so this compares
-// each one with the list. It only catches careless tampering: anyone who replaces Fox Sake can also
+// each one with the list (manifest.json by content: Mozilla's signing changes its spacing). It only catches careless tampering: anyone who replaces Fox Sake can also
 // replace the list and this check. The hash of integrity.json is shown as the "build fingerprint".
 
 const INTEGRITY_FILE = "integrity.json";
@@ -355,7 +356,7 @@ export async function checkIntegrity(fetchFn = globalThis.fetch, now = Date.now(
     for (const [path, expected] of Object.entries(list)) {
       if (!SAFE_PATH.test(path) || path === INTEGRITY_FILE) { problems.push(`${path}: not a valid entry`); continue; }
       let actual = null;
-      try { actual = await sha256Hex(await get(path)); } catch { /* missing */ }
+      try { actual = await sha256Hex(comparableBytes(path, await get(path))); } catch { /* missing */ }
       if (actual === null) problems.push(`${path} is missing`);
       else if (actual !== expected) problems.push(`${path} was changed`);
     }

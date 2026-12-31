@@ -34,7 +34,8 @@ real updates, and an update gets all of the extension's saved data. Install exte
 2. Download `foxsake-<version>.xpi` from the [latest release](https://github.com/Jprdgza/foxsake/releases/latest)
    and drag it into a Zen window, or build it yourself (see below).
 
-Fox Sake updates come only from that releases page. Never install a Fox Sake `.xpi` someone sends you: with
+Fox Sake updates come only from that releases page and from its
+[page on addons.mozilla.org](https://addons.mozilla.org/firefox/addon/fox-sake/), which the browser checks by itself. Never install a Fox Sake `.xpi` someone sends you: with
 signing off, any file that calls itself Fox Sake installs as an update and can read the private IDs of every
 extension you converted. Fox Sake's page shows which copy you have and checks its own files at startup; if
 they don't match its build, it shows a red warning. (That check only catches careless tampering.)

@@ -332,11 +332,12 @@ make that harder, not impossible:
   file in the add-on, and prints the `.xpi`'s SHA-256 and the "build fingerprint" (the SHA-256 of
   `integrity.json`). An add-on can't read its own files from disk, so at startup the background (and the
   page, when opened) fetches each listed file from its own `moz-extension://` URL, hashes it with WebCrypto
-  and compares (`checkIntegrity()` in `app/library.js`). A mismatch, a missing file or a missing list shows
+  and compares (`checkIntegrity()` in `app/library.js`). `manifest.json` is compared by content, because Mozilla's
+  signing changes its spacing. A mismatch, a missing file or a missing list shows
   a red card and sets the red "!" badge. This only catches careless tampering: whoever replaces Fox Sake can
   replace the list and the check too.
-- **One update channel.** The page always shows where Fox Sake updates come from (the GitHub releases page
-  named in the README) and says never to install a Fox Sake `.xpi` someone sends. It shows this copy's
+- **Known update channels.** The page always shows where Fox Sake updates come from (its addons.mozilla.org
+  page and the GitHub releases page) and says never to install a Fox Sake `.xpi` someone sends. It shows this copy's
   version and install type from `management.getSelf()`, the install or update date Fox Sake recorded in
   `runtime.onInstalled` (the browser doesn't give add-ons that date), and the start of the build fingerprint.
 - **`foxsake doctor`.** Fox Sake 1.0 registered a native messaging helper (`foxsake.json` in

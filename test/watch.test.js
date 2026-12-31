@@ -263,6 +263,28 @@ test("the self-integrity check flags a changed or missing file", async () => {
   assert.equal(none.ok, false, "a missing integrity.json counts as tampering");
 });
 
+// Mozilla's signing re-spaces manifest.json, which 2.0.7 took for tampering in every copy from addons.mozilla.org.
+test("the self-integrity check accepts a re-spaced manifest.json, but not a changed one", async () => {
+  const { createHash } = await import("node:crypto");
+  const { comparableBytes } = await import("../src/core/integrity.js");
+  const enc = (t) => new TextEncoder().encode(t);
+  const sha = (p, t) => createHash("sha256").update(comparableBytes(p, enc(t))).digest("hex");
+  const built = '{\n  "name": "Fox Sake",\n  "permissions": ["storage", "alarms"]\n}\n';
+  const files = { "manifest.json": built, "data.json": '{"a": 1}' };
+  const list = JSON.stringify({ files: Object.fromEntries(Object.entries(files).map(([p, t]) => [p, sha(p, t)])) });
+  const check = (served) => lib.checkIntegrity(async (url) => new Response(enc({ "integrity.json": list, ...files, ...served }[url.replace("moz-extension://fox/", "")])));
+
+  let fake = fakeBrowser([], { integrity: { ok: false, problems: ["manifest.json was changed"] } });
+  assert.equal((await check({ "manifest.json": JSON.stringify(JSON.parse(built), null, 4) })).ok, true);
+  assert.equal(fake.store.integrity.ok, true, "the false alarm saved by 2.0.7 is cleared");
+  assert.equal(fake.badge.text, "");
+
+  fake = fakeBrowser([]);
+  assert.deepEqual((await check({ "manifest.json": built.replace('"alarms"', '"alarms", "tabs"') })).problems, ["manifest.json was changed"]);
+  assert.deepEqual((await check({ "manifest.json": "not json" })).problems, ["manifest.json was changed"]);
+  assert.deepEqual((await check({ "data.json": '{"a":1}' })).problems, ["data.json was changed"], "other files stay byte for byte");
+});
+
 // Review 2026-12, finding 5: "This update adds" lists content-script sites and optional → required.
 test("an update that adds an <all_urls> content script, or makes <all_urls> required, says so", async () => {
   const { convert } = await import("../src/core/convert.js");

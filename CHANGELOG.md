@@ -3,6 +3,15 @@
 Notable changes to Fox Sake. Versions follow [semver](https://semver.org). Since 2.0.0 the add-on
 and the CLI share one version number.
 
+## 2.0.8 — 2026-12-31
+
+### Fixed
+
+- **No more false "Fox Sake's own files don't match its build" warning.** Mozilla changes the spacing in
+  `manifest.json` when it signs an add-on, and Fox Sake took that for tampering in every copy from
+  addons.mozilla.org. That file is now compared by its content. All other files are still compared byte for byte.
+- Fox Sake's page and the README now name addons.mozilla.org as a place its updates come from.
+
 ## 2.0.7 — 2026-12-28
 
 Security fixes from the second December 2026 review.

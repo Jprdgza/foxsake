@@ -12,7 +12,7 @@ import { randomPart } from "./ids.js";
 import { wrapSandboxPages, UnsandboxedError } from "./sandbox.js";
 import { assertNothingPrivateAccessible } from "./war.js";
 
-export const FOXSAKE_VERSION = "2.0.7";
+export const FOXSAKE_VERSION = "2.0.8";
 
 /**
  * Opens a package and returns {files, manifest, chromeId, localId, format, packageSha256} without changing anything.

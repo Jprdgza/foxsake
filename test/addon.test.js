@@ -105,13 +105,14 @@ test("the converter page never changes other add-ons", () => {
 
 test("the add-on build lists the SHA-256 of every file in integrity.json (review 2026-12, finding 2)", async () => {
   const { createHash } = await import("node:crypto");
+  const { comparableBytes } = await import("../src/core/integrity.js");
   const out = execFileSync(process.execPath, [join(ROOT, "scripts", "build-addon.js")], { encoding: "utf8" });
   const xpiBytes = readFileSync(join(ROOT, "out", `foxsake-${FOXSAKE_VERSION}.xpi`));
   assert.match(out, new RegExp(`SHA-256 of the \\.xpi: +${createHash("sha256").update(xpiBytes).digest("hex")}`));
   const files = readZip(xpiBytes);
   const { files: list } = JSON.parse(toText(files.get("integrity.json")));
   assert.deepEqual(Object.keys(list).sort(), [...files.keys()].filter((p) => p !== "integrity.json").sort());
-  for (const [p, sha] of Object.entries(list)) assert.equal(createHash("sha256").update(files.get(p)).digest("hex"), sha, p);
+  for (const [p, sha] of Object.entries(list)) assert.equal(createHash("sha256").update(comparableBytes(p, files.get(p))).digest("hex"), sha, p);
 });
 
 test("foxsake doctor finds Fox Sake 1.0 helper registrations (review 2026-12, finding 2)", async () => {

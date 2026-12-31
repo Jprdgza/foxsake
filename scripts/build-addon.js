@@ -11,6 +11,7 @@ import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rm
 import { join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeZip } from "../src/core/archive.js";
+import { comparableBytes } from "../src/core/integrity.js";
 
 const ROOT = join(fileURLToPath(import.meta.url), "..", "..");
 const OUT = join(ROOT, "out");
@@ -51,14 +52,14 @@ for (const [p, bytes] of files) {
   }
 }
 
-// integrity.json: the SHA-256 of every other file in the add-on. At startup the add-on fetches its own
+// integrity.json: the SHA-256 of every other file in the add-on (for manifest.json, of its content without spacing). At startup the add-on fetches its own
 // files and compares (checkIntegrity() in app/library.js). This only catches careless tampering: whoever
 // replaces Fox Sake can replace this list and the check too. Its own hash is the "build fingerprint"
 // the page shows, which can be compared with the one published with a release.
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const INTEGRITY = "integrity.json";
 files.delete(INTEGRITY);
-const integrity = { files: Object.fromEntries([...files.keys()].sort().map((p) => [p.split("\\").join("/"), sha256(files.get(p))])) };
+const integrity = { files: Object.fromEntries([...files.keys()].sort().map((p) => [p.split("\\").join("/"), sha256(comparableBytes(p, files.get(p)))])) };
 const integrityBytes = new TextEncoder().encode(JSON.stringify(integrity, null, 2) + "\n");
 writeFileSync(join(DIST, INTEGRITY), integrityBytes);
 files.set(INTEGRITY, integrityBytes);
